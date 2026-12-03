@@ -6,9 +6,11 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 from sar_pipeline import (
+    _log_progress,
     inspect_source,
     run_calibration,
     run_evaluate,
@@ -56,6 +58,9 @@ def run_cli(argv: list[str] | None = None) -> int:
     root = resolve_repo_root(args.repo_root)
     output = validate_output_path(root, Path(args.output).resolve() if args.output else
                                   Path(__file__).resolve().parent / "radioactive_sar_runs" / "pilot_001")
+    stage_name = args.mode + (f" ({args.arm})" if args.arm else "")
+    started = time.perf_counter()
+    _log_progress(stage_name, detail="started")
     try:
         if args.mode == "inspect":
             result = run_inspect(root, output, strict=args.strict,
@@ -74,9 +79,11 @@ def run_cli(argv: list[str] | None = None) -> int:
             result = run_evaluate(root, output, args.arm)
         else:
             result = run_report(output, repo_root=root)
+        _log_progress(stage_name, detail=f"completed in {time.perf_counter() - started:.1f}s")
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False, default=str))
         return 0
     except Exception as exc:
+        _log_progress(stage_name, detail=f"failed after {time.perf_counter() - started:.1f}s")
         print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         return 2
 

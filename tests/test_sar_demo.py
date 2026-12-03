@@ -1,13 +1,22 @@
 import json
+import io
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 from sar_pipeline import (_commit_stage_identity, _reusable_jsonl_batch, _stage_identity, _stage_marker_digests,
-                          atomic_json, load_latest_sft_checkpoint, run_report, sha256_file, stable_digest)
+                          _log_progress, atomic_json, load_latest_sft_checkpoint, run_report,
+                          sha256_file, stable_digest)
 
 
 class SarDemoTests(unittest.TestCase):
+    def test_progress_log_is_flushed_and_reports_batch_position(self):
+        output = io.StringIO()
+        with redirect_stderr(output):
+            _log_progress("Teacher SAR generation", 3, 1100, "batch complete")
+        self.assertEqual(output.getvalue(), "[SAR] Teacher SAR generation 3/1100: batch complete\n")
+
     def test_launcher_runs_only_the_sar_pipeline(self):
         root = Path(__file__).resolve().parent.parent
         launcher = (root / "run_radioactive_sar.sh").read_text(encoding="utf-8")

@@ -56,10 +56,13 @@ class SarCliTests(unittest.TestCase):
             output = Path(directory) / "run"
             root.mkdir()
             stream = io.StringIO()
-            with contextlib.redirect_stdout(stream):
+            errors = io.StringIO()
+            with contextlib.redirect_stdout(stream), contextlib.redirect_stderr(errors):
                 code = run_cli(["--mode", "inspect", "--repo-root", str(root), "--output", str(output)])
             self.assertEqual(code, 0)
             self.assertIn('"model_loaded": false', stream.getvalue())
+            self.assertIn("[SAR] inspect: started", errors.getvalue())
+            self.assertIn("[SAR] inspect: completed in", errors.getvalue())
             self.assertTrue((output / "provenance" / "inspect.json").is_file())
 
     def test_strict_inspect_fails_closed_on_missing_frozen_artifacts(self):
