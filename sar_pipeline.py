@@ -37,6 +37,10 @@ def _format_duration(seconds: float) -> str:
     return f"{seconds}s"
 
 
+def _teacher_generation_batch_size(config: Any) -> int:
+    return max(1, int(config.batch_size))
+
+
 def _log_progress(stage: str, current: int | None = None, total: int | None = None,
                   detail: str | None = None, started_at: float | None = None,
                   completed_before: int = 0) -> None:
@@ -1613,6 +1617,7 @@ def run_generation(repo_root: str | Path, output: str | Path, arm: str,
     cohorts = prepare_cohorts(root, out, train_prompts_path, eval_prompts_path)
     rows = cohorts["train"] + cohorts["validation"]
     config = E2Config()
+    batch_size = _teacher_generation_batch_size(config)
     source_commit = inspect_source(root)["source_commit"]
     if source_commit is None: raise ValueError("KLRD_RS_SOURCE_COMMIT_UNRESOLVED: run inspect on a valid Git checkout")
     cohort_manifest = json.loads((out / "cohorts" / "manifest.json").read_text(encoding="utf-8"))
@@ -1623,6 +1628,7 @@ def run_generation(repo_root: str | Path, output: str | Path, arm: str,
                 "sar_method": "contextual_rotation_gate_v1" if arm == "sar" else arm,
                 "sampling": {"tau": config.tau, "top_p": 1.0, "top_k": 0,
                              "max_new_tokens": 512, "kl_stride": config.kl_stride,
+                             "batch_size": batch_size,
                              "generation_seed": config.generation_seed, "phase": 0,
                              "seed_protocol": "sar-v1-common"}}
     generation_dir = out / "generation" / arm
@@ -1631,7 +1637,6 @@ def run_generation(repo_root: str | Path, output: str | Path, arm: str,
     marker_digests = _stage_marker_digests(generation_dir, identity)
     current_marker_digest = stable_digest(identity)
     records_by_id = {}
-    batch_size = max(1, min(2, config.batch_size))
     total_batches = (len(rows) + batch_size - 1) // batch_size
     cached_batches = 0
     generation_started = time.monotonic()

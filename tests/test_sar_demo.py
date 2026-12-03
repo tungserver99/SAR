@@ -6,12 +6,18 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
+from klrd_rs.e2.config import E2Config
 from sar_pipeline import (_commit_stage_identity, _reusable_jsonl_batch, _stage_identity, _stage_marker_digests,
-                          _log_progress, atomic_json, load_latest_sft_checkpoint, run_report,
+                          _log_progress, _teacher_generation_batch_size, atomic_json,
+                          load_latest_sft_checkpoint, run_report,
                           sha256_file, stable_digest)
 
 
 class SarDemoTests(unittest.TestCase):
+    def test_teacher_generation_uses_configured_batch_size(self):
+        self.assertEqual(E2Config().batch_size, 8)
+        self.assertEqual(_teacher_generation_batch_size(E2Config()), 8)
+
     def test_progress_log_includes_eta_from_completed_steps(self):
         output = io.StringIO()
         with patch("time.monotonic", return_value=160), redirect_stderr(output):
