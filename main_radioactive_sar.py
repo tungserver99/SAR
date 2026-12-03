@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone SAR V1 experiment CLI; KLRD_RS source is resolved read-only."""
+"""Standalone SAR V1 experiment CLI with the required KLRD code vendored locally."""
 
 from __future__ import annotations
 
@@ -33,19 +33,15 @@ def validate_output_path(repo_root: str | Path, output: str | Path) -> Path:
 def resolve_repo_root(value: str | None) -> Path:
     if value:
         return Path(value).resolve()
-    here = Path(__file__).resolve().parent
-    candidates = [here / "KLRD_RS", here.parent / "KLRD_RS", here]
-    for path in candidates:
-        if (path / "klrd_rs" / "e2" / "frozen.py").is_file():
-            return path.resolve()
-    return (here.parent / "KLRD_RS").resolve()
+    return Path(__file__).resolve().parent / "portable_bundle"
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="KLRD-RS SAR V1 radioactive fingerprinting")
     parser.add_argument("--mode", required=True,
         choices=("inspect", "calibrate", "generate", "sft", "evaluate", "report"))
-    parser.add_argument("--repo-root", help="KLRD_RS checkout; defaults to the sibling checkout")
+    parser.add_argument("--repo-root", "--artifact-root", dest="repo_root",
+        help="SAR-local portable artifact bundle; defaults to ./portable_bundle (no KLRD_RS checkout needed)")
     parser.add_argument("--output", help="isolated run directory; default: <SAR folder>/radioactive_sar_runs/pilot_001")
     parser.add_argument("--arm", choices=ARMS, help="one arm only; required for generate/sft/evaluate")
     parser.add_argument("--train-prompts", help="optional JSONL with exactly 2,200 train+validation prompts; defaults to receipt-verified E3 pilot selection")

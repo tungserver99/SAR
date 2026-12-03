@@ -18,6 +18,7 @@ env/
 
 # SAR experiment outputs and temporary atomic-write files
 radioactive_sar_runs/
+portable_bundle/
 *.tmp
 
 # OS/editor noise

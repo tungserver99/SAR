@@ -4,7 +4,7 @@
 
 **Goal:** Add a runnable SAR V1 experiment in this folder that reuses KLRD_RS frozen E1/E2/E3 behavior and provides one shell script for the full server-side sequence.
 
-**Architecture:** Keep SAR implementation files in this writable folder and resolve the adjacent KLRD_RS source root at runtime. Reuse unchanged KLRD objects for frozen artifacts, exact readout/verifier, E2 cached teacher session and E3 cohort/SFT primitives; add analytic gate, SAR calibration, row-wise generation and text-only Llama SFT orchestration. A single `.sh` file invokes each CLI stage in order and never configures Python or installs packages.
+**Architecture:** Keep the experiment implementation and a pinned copy of the required `klrd_rs` Python package in this SAR folder. Use a local `portable_bundle/` for verified E1/E2/E3 frozen inputs; a preparation script builds it from the supplied KLRD_RS checkout, and Git ignores the private bundle. The server needs only the SAR folder, its prepared bundle, its Python environment, and model cache. A single `.sh` file invokes each CLI stage in order and never configures Python or installs packages.
 
 **Tech Stack:** Python, PyTorch, NumPy, existing KLRD_RS modules; Bash launcher; CPU-only toy tests.
 
@@ -17,7 +17,7 @@
 - SAR uses analytic tangent, `r=b/a`, calibration-only `r_ref`, clamp `[0.5,2.0]`, and independent lambda calibration at mean KL `<=0.005` and p99 `<=0.05`.
 - Never fit thresholds on teacher/student outputs or select settings by held-out p-values.
 - Do not download models, install packages, run GPU inference/training, or launch real experiments while coding.
-- Missing private artifacts fail clearly; do not generate substitute data or write historic run folders.
+- Missing private artifacts fail clearly; do not generate substitute data or write historic run folders. The private bundle is checksum-verified and excluded from Git.
 - The launcher runs `inspect → calibrate → generate → sft → evaluate → report`; execution on the GPU server is user initiated.
 
 ## Review Focus

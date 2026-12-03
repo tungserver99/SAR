@@ -10,6 +10,8 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
+VENDORED_KLRD_RS_COMMIT = "b343334444aecce04d5af7db3640721ea34f6b23"
+
 
 def sha256_file(path: str | Path) -> str:
     digest = hashlib.sha256()
@@ -144,6 +146,9 @@ def inspect_source(repo_root: str | Path, require_calibration: bool = True) -> d
         missing = [name for name in missing if not name.startswith("E1 calibration") and name not in
                    ("E1 strength contexts", "E1 calibration key vectors")]
     git = _git_head(root)
+    bundle_manifest = root / "sar_portable_assets.json"
+    if not bundle_manifest.is_file(): missing.append("SAR portable artifact bundle manifest")
+    elif verify_portable_bundle(root).get("status") != "PASS": missing.append("SAR portable artifact bundle integrity")
     return {"repo_root": str(root), "source_commit": git, "artifacts": {
         name: {"path": str(path), "exists": path.is_file(),
               "sha256": sha256_file(path) if path.is_file() else None}
@@ -151,62 +156,66 @@ def inspect_source(repo_root: str | Path, require_calibration: bool = True) -> d
 
 
 def _git_head(repo_root: Path) -> str | None:
-    """Read the checked-out commit directly from Git metadata without subprocesses."""
-    import re
-    git_entry = repo_root / ".git"
+    """Return the exact commit from which the checked-in KLRD modules were vendored."""
+    manifest_path = Path(__file__).resolve().parent / "klrd_rs" / "VENDORED_SOURCE.json"
     try:
-        if git_entry.is_dir(): git_dir = git_entry
-        elif git_entry.is_file():
-            line = git_entry.read_text(encoding="utf-8").strip()
-            if not line.lower().startswith("gitdir:"): return None
-            value = Path(line.split(":", 1)[1].strip())
-            git_dir = (repo_root / value).resolve() if not value.is_absolute() else value.resolve()
-        else: return None
-        head = (git_dir / "HEAD").read_text(encoding="ascii").strip()
-        if re.fullmatch(r"[0-9a-fA-F]{40,64}", head): return head.lower()
-        if not head.startswith("ref: "): return None
-        ref = head[5:]
-        ref_path = git_dir / ref
-        if ref_path.is_file():
-            value = ref_path.read_text(encoding="ascii").strip()
-            return value.lower() if re.fullmatch(r"[0-9a-fA-F]{40,64}", value) else None
-        packed = git_dir / "packed-refs"
-        if packed.is_file():
-            for line in packed.read_text(encoding="ascii").splitlines():
-                if line.endswith(" " + ref):
-                    value = line.split(" ", 1)[0]
-                    return value.lower() if re.fullmatch(r"[0-9a-fA-F]{40,64}", value) else None
-    except (OSError, UnicodeError, ValueError):
+        source = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return VENDORED_KLRD_RS_COMMIT if source.get("source_commit") == VENDORED_KLRD_RS_COMMIT else None
+    except (OSError, ValueError):
         return None
-    return None
+
+
+def verify_portable_bundle(repo_root: str | Path) -> dict[str, Any]:
+    root = Path(repo_root).resolve()
+    manifest_path = root / "sar_portable_assets.json"
+    if not manifest_path.is_file():
+        raise ValueError(f"SAR_PORTABLE_BUNDLE_MISSING: run prepare_sar_assets.py and transfer {root}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("schema") != "sar.portable_assets.v1" or manifest.get("klrd_rs_source_commit") != VENDORED_KLRD_RS_COMMIT:
+        raise ValueError("SAR_PORTABLE_BUNDLE_IDENTITY_MISMATCH")
+    for relative, expected in manifest.get("files", {}).items():
+        path = (root / relative).resolve()
+        if root not in path.parents or not path.is_file() or sha256_file(path) != expected:
+            raise ValueError(f"SAR_PORTABLE_BUNDLE_CHECKSUM_MISMATCH: {relative}")
+    receipt = root / "e2_inputs_v2" / "source_receipt.json"
+    if not receipt.is_file() or sha256_file(receipt) != manifest.get("source_receipt_sha256"):
+        raise ValueError("SAR_PORTABLE_BUNDLE_RECEIPT_MISMATCH")
+    return {"status": "PASS", "files": len(manifest.get("files", {})),
+            "source_receipt_sha256": manifest["source_receipt_sha256"]}
 
 
 def load_frozen_source(repo_root: str | Path) -> dict[str, Any]:
-    """Call the authoritative KLRD E1 loader after adding its checkout to sys.path."""
-    import sys
+    """Call the vendored KLRD E1 loader against the SAR-local artifact bundle."""
     root = Path(repo_root).resolve()
-    if not (root / "klrd_rs" / "e2" / "frozen.py").is_file():
-        raise ValueError(f"KLRD_RS_SOURCE_MISSING: expected {root / 'klrd_rs' / 'e2' / 'frozen.py'}")
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
+    verify_portable_bundle(root)
+    vendor_root = _ensure_klrd_import(root)
+    if not (vendor_root / "klrd_rs" / "e2" / "frozen.py").is_file():
+        raise ValueError(f"SAR_VENDORED_KLRD_CODE_MISSING: expected {vendor_root / 'klrd_rs' / 'e2' / 'frozen.py'}")
     import klrd_rs
-    package_path = Path(klrd_rs.__file__).resolve()
-    if root != package_path.parent.parent and root not in package_path.parents:
-        raise ValueError(f"KLRD_RS_IMPORT_CONFLICT: loaded {package_path} instead of checkout {root}")
     from klrd_rs.e2.frozen import load_frozen
     return load_frozen(root)
 
 
 def _ensure_klrd_import(repo_root: str | Path | None = None) -> Path:
     import sys
-    here = Path(__file__).resolve().parent
-    candidates = [Path(repo_root).resolve()] if repo_root is not None else []
-    candidates.extend([here / "KLRD_RS", here.parent / "KLRD_RS", here])
-    for candidate in candidates:
-        if (candidate / "klrd_rs" / "__init__.py").is_file():
-            if str(candidate) not in sys.path: sys.path.insert(0, str(candidate))
-            return candidate
-    raise ValueError("KLRD_RS_SOURCE_MISSING: pass --repo-root or place this folder beside the KLRD_RS checkout")
+    import importlib
+    vendor_root = Path(__file__).resolve().parent
+    if not (vendor_root / "klrd_rs" / "__init__.py").is_file():
+        raise ValueError(f"SAR_VENDORED_KLRD_CODE_MISSING: expected {vendor_root / 'klrd_rs'}")
+    vendor_path = str(vendor_root)
+    sys.path[:] = [entry for entry in sys.path if Path(entry or ".").resolve() != vendor_root]
+    sys.path.insert(0, vendor_path)
+    existing = sys.modules.get("klrd_rs")
+    if existing is not None:
+        existing_path = getattr(existing, "__file__", None)
+        if not existing_path or Path(existing_path).resolve().parent.parent != vendor_root:
+            for name in [name for name in sys.modules if name == "klrd_rs" or name.startswith("klrd_rs.")]:
+                del sys.modules[name]
+    importlib.invalidate_caches()
+    import klrd_rs
+    if Path(klrd_rs.__file__).resolve().parent.parent != vendor_root:
+        raise ValueError(f"SAR_VENDORED_KLRD_IMPORT_CONFLICT: loaded {klrd_rs.__file__} instead of {vendor_root}")
+    return vendor_root
 
 
 def _calibration_artifacts(repo_root: str | Path) -> tuple[dict, Any, Any, dict]:
@@ -671,7 +680,7 @@ def _sft_tokenized_example(tokenizer: Any, row: dict, max_length: int = 4096) ->
 
 def _student_profile(repo_root: Path) -> dict[str, Any]:
     import re
-    path = Path(repo_root) / "configs" / "model_profiles" / "llama32_3b.yaml"
+    path = Path(__file__).resolve().parent / "configs" / "model_profiles" / "llama32_3b.yaml"
     if not path.is_file(): raise ValueError(f"MISSING_REQUIRED_PROFILE: {path}")
     values = {}
     for line in path.read_text(encoding="utf-8").splitlines():

@@ -2,12 +2,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -f "$SCRIPT_DIR/klrd_rs/e2/frozen.py" ]]; then
-  REPO_ROOT="$SCRIPT_DIR"
-elif [[ -f "$SCRIPT_DIR/../KLRD_RS/klrd_rs/e2/frozen.py" ]]; then
-  REPO_ROOT="$(cd -- "$SCRIPT_DIR/../KLRD_RS" && pwd)"
-else
-  echo "KLRD_RS source not found. Place this folder beside the KLRD_RS checkout." >&2
+if [[ ! -f "$SCRIPT_DIR/klrd_rs/e2/frozen.py" ]]; then
+  echo "SAR's vendored KLRD-RS modules are missing. Restore the tracked klrd_rs/ folder." >&2
+  exit 2
+fi
+REPO_ROOT="$SCRIPT_DIR/portable_bundle"
+if [[ ! -f "$REPO_ROOT/sar_portable_assets.json" ]]; then
+  echo "SAR's frozen artifact bundle is missing. On a machine with KLRD_RS, run:" >&2
+  echo "  python prepare_sar_assets.py --source-root /path/to/KLRD_RS" >&2
+  echo "Then transfer the entire SAR folder, including portable_bundle/, to this server." >&2
   exit 2
 fi
 

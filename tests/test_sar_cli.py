@@ -1,13 +1,38 @@
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from main_radioactive_sar import run_cli, validate_output_path
+from main_radioactive_sar import run_cli, resolve_repo_root, validate_output_path
+from sar_pipeline import VENDORED_KLRD_RS_COMMIT, _ensure_klrd_import, sha256_file, verify_portable_bundle
 
 
 class SarCliTests(unittest.TestCase):
+    def test_runtime_resolves_only_sar_local_vendored_code_and_bundle(self):
+        sar_root = Path(__file__).resolve().parent.parent
+        self.assertEqual(resolve_repo_root(None), sar_root / "portable_bundle")
+        self.assertEqual(_ensure_klrd_import(), sar_root)
+
+    def test_portable_bundle_manifest_is_self_contained_and_verified(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            asset = root / "receipt.json"
+            asset.write_text("{}", encoding="utf-8")
+            (root / "e2_inputs_v2").mkdir()
+            receipt = root / "e2_inputs_v2" / "source_receipt.json"
+            receipt.write_text("frozen", encoding="utf-8")
+            manifest = {"schema": "sar.portable_assets.v1",
+                "klrd_rs_source_commit": VENDORED_KLRD_RS_COMMIT,
+                "source_receipt_sha256": sha256_file(receipt),
+                "files": {"receipt.json": sha256_file(asset)}}
+            (root / "sar_portable_assets.json").write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertEqual(verify_portable_bundle(root)["status"], "PASS")
+            asset.write_text("changed", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "SAR_PORTABLE_BUNDLE_CHECKSUM_MISMATCH"):
+                verify_portable_bundle(root)
+
     def test_inspect_reports_missing_artifacts_without_loading_models(self):
         allowed_root = Path(__file__).resolve().parent.parent / "radioactive_sar_runs"
         allowed_root.mkdir(exist_ok=True)
