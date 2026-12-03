@@ -7,9 +7,24 @@ from pathlib import Path
 
 from main_radioactive_sar import run_cli, resolve_repo_root, validate_output_path
 from sar_pipeline import VENDORED_KLRD_RS_COMMIT, _ensure_klrd_import, sha256_file, verify_portable_bundle
+from klrd_rs.e2.config import E2Config
 
 
 class SarCliTests(unittest.TestCase):
+    def test_hugging_face_loading_is_cache_first_with_explicit_offline_opt_in(self):
+        sar_root = Path(__file__).resolve().parent.parent
+        runtime_files = [sar_root / "sar_pipeline.py", sar_root / "klrd_rs" / "model.py",
+                         sar_root / "klrd_rs" / "e2" / "sampler.py"]
+        runtime = "\n".join(path.read_text(encoding="utf-8") for path in runtime_files)
+        readme = (sar_root / "README.md").read_text(encoding="utf-8")
+
+        self.assertNotIn('os.environ["HF_HUB_OFFLINE"] = "1"', runtime)
+        self.assertNotIn("local_files_only=True", runtime)
+        self.assertEqual(E2Config().revision, "aa8e72537993ba99e69dfaafa59ed015b17504d1")
+        self.assertIn("HF_HUB_OFFLINE=1", readme)
+        self.assertIn("cache-first", readme)
+        self.assertIn('atomic_json(revision_lock_path, lock)', runtime_files[0].read_text(encoding="utf-8"))
+
     def test_runtime_resolves_only_sar_local_vendored_code_and_bundle(self):
         sar_root = Path(__file__).resolve().parent.parent
         self.assertEqual(resolve_repo_root(None), sar_root / "portable_bundle")
