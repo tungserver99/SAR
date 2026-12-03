@@ -36,17 +36,9 @@ python "$CLI" --mode inspect --strict --repo-root "$REPO_ROOT" --output "$OUTPUT
   "${PROMPT_ARGS[@]}"
 python "$CLI" --mode calibrate --repo-root "$REPO_ROOT" --output "$OUTPUT_DIR"
 
-for ARM in clean klrd sar random_gate; do
-  python "$CLI" --mode generate --arm "$ARM" --repo-root "$REPO_ROOT" --output "$OUTPUT_DIR" \
-    "${PROMPT_ARGS[@]}"
-done
-
-for ARM in clean klrd sar random_gate; do
-  python "$CLI" --mode sft --arm "$ARM" --repo-root "$REPO_ROOT" --output "$OUTPUT_DIR"
-done
-
-for ARM in clean klrd sar random_gate; do
-  python "$CLI" --mode evaluate --arm "$ARM" --repo-root "$REPO_ROOT" --output "$OUTPUT_DIR"
-done
+python "$CLI" --mode generate --arm sar --repo-root "$REPO_ROOT" --output "$OUTPUT_DIR" \
+  "${PROMPT_ARGS[@]}"
+python "$CLI" --mode sft --arm sar --repo-root "$REPO_ROOT" --output "$OUTPUT_DIR"
+python "$CLI" --mode evaluate --arm sar --repo-root "$REPO_ROOT" --output "$OUTPUT_DIR"
 
 python "$CLI" --mode report --repo-root "$REPO_ROOT" --output "$OUTPUT_DIR"

@@ -56,7 +56,7 @@ class SarSftTests(unittest.TestCase):
         self.assertTrue(all(item["p_value"] == 1.0 for item in report["groups"]))
         self.assertEqual(report["summary"][0]["detections"], 0)
 
-    def test_checkpoint_loader_rejects_changed_identity_and_returns_latest(self):
+    def test_checkpoint_loader_ignores_incomplete_or_changed_checkpoints_and_returns_latest_match(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.assertIsNone(load_latest_sft_checkpoint(root, {"arm": "sar"}))
@@ -67,8 +67,9 @@ class SarSftTests(unittest.TestCase):
             meta = {"identity": {"arm": "sar"}, "files": {"runtime.pt": sha256_file(checkpoint / "runtime.pt")}, "cursor": 16, "serial": 1}
             (checkpoint / "complete.json").write_text(json.dumps(meta), encoding="utf-8")
             self.assertEqual(load_latest_sft_checkpoint(root, {"arm": "sar"})[1]["cursor"], 16)
-            with self.assertRaisesRegex(ValueError, "CHECKPOINT_IDENTITY_MISMATCH"):
-                load_latest_sft_checkpoint(root, {"arm": "clean"})
+            self.assertIsNone(load_latest_sft_checkpoint(root, {"arm": "clean"}))
+            (root / "resume_00000002").mkdir()
+            self.assertEqual(load_latest_sft_checkpoint(root, {"arm": "sar"})[0], checkpoint)
 
 
 if __name__ == "__main__":

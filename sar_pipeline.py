@@ -109,8 +109,46 @@ def validate_prompt_splits(train: list[dict], validation: list[dict], evaluation
     return {"counts": counts, "unique_ids": len(seen_ids), "overlap": False}
 
 
+_NON_SCIENTIFIC_IDENTITY_KEYS = frozenset({
+    "code_sha256", "cli_sha256", "sar_source_sha256", "sar_core_sha256", "sar_pipeline_sha256",
+    "random_gate_seed",
+})
+
+
+def _resume_identity(value: Any) -> Any:
+    """Drop source-edit metadata while retaining model/data/method parameters."""
+    if isinstance(value, dict):
+        result = {key: _resume_identity(item) for key, item in value.items()
+                  if key not in _NON_SCIENTIFIC_IDENTITY_KEYS}
+        # Migrate identities written before the SAR-only demo gave the existing
+        # method an explicit name; these defaults describe the same protocol.
+        if "source" in result and "calibration_keys" in result:
+            result.setdefault("sar_method", "contextual_rotation_gate_v1")
+        if (result.get("arm") == "sar" and ("cohort_manifest_sha256" in result or "train_validation_sha256" in result)
+                and "sampling" in result):
+            result.setdefault("sar_method", "contextual_rotation_gate_v1")
+            result.pop("cohort_manifest_sha256", None)
+            result.pop("train_validation_sha256", None)
+        if (result.get("arm") == "sar" and "sampling" in result
+                and {"tau", "kl_stride"} <= set(result["sampling"])):
+            result["sampling"].setdefault("generation_seed", 2026110102)
+            result["sampling"].setdefault("phase", 0)
+            result["sampling"].setdefault("seed_protocol", "sar-v1-common")
+        if ("adapter_sha256" in result and "eval_prompts_sha256" in result
+                and "temperature" in result.get("sampling", {})):
+            result["sampling"].setdefault("seed_base", 2026120305)
+            result["sampling"].setdefault("phase", 0)
+            result["sampling"].setdefault("seed_protocol", "student-eval-common")
+        if "base_model" in result and "source_data_sha256" in result:
+            result.setdefault("training_protocol", "text_only_lora_response_ce_v1")
+        return result
+    if isinstance(value, list): return [_resume_identity(item) for item in value]
+    if isinstance(value, tuple): return tuple(_resume_identity(item) for item in value)
+    return value
+
+
 def verify_run_identity(previous: dict[str, Any], current: dict[str, Any]) -> bool:
-    if previous != current:
+    if _resume_identity(previous) != _resume_identity(current):
         raise ValueError("RUN_IDENTITY_CHANGED: preserve this run and choose a new output directory")
     return True
 
@@ -496,15 +534,20 @@ def prepare_cohorts(repo_root: str | Path, output: str | Path, train_prompts_pat
     manifest_path = cohort_dir / "manifest.json"
     if manifest_path.is_file():
         previous = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if previous != manifest:
-            raise ValueError("COHORT_IDENTITY_CHANGED: use a new output directory; existing cohorts are immutable")
-        for name, expected in (("train.jsonl", manifest["train_rows_sha256"]),
-                               ("train_validation.jsonl", manifest["validation_rows_sha256"]),
-                               ("evaluation.jsonl", manifest["evaluation_rows_sha256"])):
-            path = cohort_dir / name
-            if not path.is_file() or stable_digest(read_jsonl(path)) != expected:
-                raise ValueError(f"COHORT_CHECKSUM_MISMATCH: {path}")
-        return {"train": training, "validation": validation, "evaluation": evaluation}
+        reusable = previous == manifest
+        if reusable:
+            for name, expected in (("train.jsonl", manifest["train_rows_sha256"]),
+                                   ("train_validation.jsonl", manifest["validation_rows_sha256"]),
+                                   ("evaluation.jsonl", manifest["evaluation_rows_sha256"])):
+                path = cohort_dir / name
+                try:
+                    valid = path.is_file() and stable_digest(read_jsonl(path)) == expected
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    valid = False
+                if not valid:
+                    reusable = False
+                    break
+        if reusable: return {"train": training, "validation": validation, "evaluation": evaluation}
     cohort_dir.mkdir(parents=True, exist_ok=True)
     atomic_jsonl(cohort_dir / "train.jsonl", training)
     atomic_jsonl(cohort_dir / "train_validation.jsonl", validation)
@@ -513,31 +556,120 @@ def prepare_cohorts(repo_root: str | Path, output: str | Path, train_prompts_pat
     return {"train": training, "validation": validation, "evaluation": evaluation}
 
 
-def _stage_identity(directory: Path, identity: dict) -> None:
+def _stage_identity(directory: Path, identity: dict) -> bool:
+    """Write the active stage identity; return whether old results are reusable."""
     path = directory / "identity.json"
-    if path.exists():
-        verify_run_identity(json.loads(path.read_text(encoding="utf-8")), identity)
-    atomic_json(path, identity)
+    pending_path = directory / "identity.pending.json"
+    markers_path = directory / "identity.markers.json"
+    current_digest = stable_digest(identity)
+    if pending_path.exists():
+        try:
+            pending = json.loads(pending_path.read_text(encoding="utf-8"))
+            same_pending = _resume_identity(pending.get("identity")) == _resume_identity(identity)
+        except (OSError, ValueError, TypeError):
+            same_pending = False
+        if not same_pending:
+            atomic_json(pending_path, {"identity": identity, "reuse_batches": False})
+            atomic_json(markers_path, {"digests": [current_digest]})
+        else:
+            try:
+                marker_digests = json.loads(markers_path.read_text(encoding="utf-8")).get("digests", [])
+                if not isinstance(marker_digests, list): marker_digests = []
+            except (OSError, ValueError, TypeError):
+                marker_digests = []
+            if current_digest not in marker_digests:
+                atomic_json(markers_path, {"digests": [current_digest]})
+        reusable = False
+    elif path.exists():
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8"))
+            reusable = _resume_identity(previous) == _resume_identity(identity)
+        except (OSError, ValueError, TypeError):
+            reusable = False
+        if reusable:
+            try:
+                marker_digests = json.loads(markers_path.read_text(encoding="utf-8")).get("digests", [])
+                if not isinstance(marker_digests, list): marker_digests = []
+            except (OSError, ValueError, TypeError):
+                marker_digests = [stable_digest(previous)]
+            if current_digest not in marker_digests:
+                marker_digests.append(current_digest)
+            atomic_json(markers_path, {"digests": sorted(set(marker_digests))})
+            atomic_json(path, identity)
+        else:
+            atomic_json(pending_path, {"identity": identity, "reuse_batches": False})
+            atomic_json(markers_path, {"digests": [current_digest]})
+    else:
+        # A new stage has no older scientific outputs to invalidate. Persist its
+        # identity now so completed batches survive a later interruption.
+        atomic_json(path, identity)
+        atomic_json(markers_path, {"digests": [current_digest]})
+        reusable = True
+    return reusable
+
+
+def _commit_stage_identity(directory: Path, identity: dict) -> None:
+    atomic_json(directory / "identity.json", identity)
+    atomic_json(directory / "identity.markers.json", {"digests": [stable_digest(identity)]})
+    (directory / "identity.pending.json").unlink(missing_ok=True)
+
+
+def _stage_marker_digests(directory: Path, identity: dict) -> set[str]:
+    current = stable_digest(identity)
+    try:
+        values = json.loads((directory / "identity.markers.json").read_text(encoding="utf-8")).get("digests", [])
+        if not isinstance(values, list): return {current}
+        return {value for value in values if isinstance(value, str)} | {current}
+    except (OSError, ValueError, TypeError):
+        return {current}
+
+
+def _reusable_jsonl_batch(path: Path, marker_path: Path, expected_ids: list[str],
+                          allowed_identity_digests: set[str], current_identity_digest: str,
+                          arm: str | None = None,
+                          expected_prompts: list[str] | None = None) -> list[dict] | None:
+    """Return a complete checksummed batch; incomplete files are regenerated by the caller."""
+    if not path.is_file() or not marker_path.is_file(): return None
+    try:
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        rows = read_jsonl(path)
+        ids = [str(row.get("prompt_id", "")) for row in rows]
+        if (marker.get("sha256") != sha256_file(path) or marker.get("prompt_ids") != expected_ids
+                or marker.get("identity") not in allowed_identity_digests
+                or (expected_prompts is not None
+                    and [row.get("prompt") for row in rows] != expected_prompts)
+                or ids != expected_ids or (arm is not None and any(row.get("arm") != arm for row in rows))):
+            return None
+        if marker.get("identity") != current_identity_digest:
+            atomic_json(marker_path, dict(marker, identity=current_identity_digest))
+        return rows
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def _verified_sft_checkpoint(path: Path, identity: dict) -> dict | None:
+    complete = path / "complete.json"
+    if not complete.is_file(): return None
+    try:
+        meta = json.loads(complete.read_text(encoding="utf-8"))
+        if _resume_identity(meta.get("identity")) != _resume_identity(identity): return None
+        actual = {file.relative_to(path).as_posix(): sha256_file(file)
+                  for file in sorted(path.rglob("*")) if file.is_file() and file.name != "complete.json"}
+        if actual != meta.get("files"): return None
+        int(meta["serial"])
+        return meta
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def load_latest_sft_checkpoint(checkpoint_root: str | Path, identity: dict) -> tuple[Path, dict] | None:
-    """Verify all committed resume checkpoints and return the highest serial."""
+    """Verify committed checkpoints and return the highest valid serial."""
     root = Path(checkpoint_root)
     if not root.exists(): return None
-    # An uncommitted atomic-directory temp is never a candidate checkpoint.
-    # Keep it for inspection and resume from the highest verified commit.
     candidates = []
     for path in sorted(root.glob("resume_*")):
-        complete = path / "complete.json"
-        if not complete.is_file(): raise ValueError(f"INCOMPLETE_CHECKPOINT_REQUIRES_INSPECTION: {path}")
-        meta = json.loads(complete.read_text(encoding="utf-8"))
-        if meta.get("identity") != identity:
-            raise ValueError(f"CHECKPOINT_IDENTITY_MISMATCH: {path}")
-        actual = {file.relative_to(path).as_posix(): sha256_file(file)
-                  for file in sorted(path.rglob("*")) if file.is_file() and file.name != "complete.json"}
-        if actual != meta.get("files"):
-            raise ValueError(f"CHECKPOINT_CHECKSUM_MISMATCH: {path}")
-        candidates.append((int(meta["serial"]), path, meta))
+        meta = _verified_sft_checkpoint(path, identity)
+        if meta is not None: candidates.append((int(meta["serial"]), path, meta))
     if not candidates: return None
     _, path, meta = max(candidates, key=lambda item: item[0])
     return path, meta
@@ -639,6 +771,8 @@ def aggregate_sar_scores(rows: list[dict], vectors: Any, key_bank: Any,
                         "eligible_tokens": int(counts[selected].sum()),
                         "vector_norm": norm, "cosine": float(cosine[key_index]),
                         "p_value": float(p_values[key_index]),
+                        "detected_at_0_01": bool(p_values[key_index] <= .01),
+                        "detected_at_0_0001": bool(p_values[key_index] <= .0001),
                         "p_underflow_to_zero": bool(p_values[key_index] == 0),
                         "minus_log10_p": float(-np.log10(max(float(p_values[key_index]), np.finfo(float).tiny)))}
                 groups.append(item)
@@ -790,9 +924,12 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
     torch.manual_seed(seed); torch.cuda.manual_seed_all(seed); random.seed(seed)
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=requested_revision,
                                               trust_remote_code=False)
-    model = AutoModelForCausalLM.from_pretrained(model_id, revision=requested_revision,
-        torch_dtype=torch.float32, attn_implementation="sdpa", trust_remote_code=False).to("cuda")
-    resolved_revision = getattr(model.config, "_commit_hash", None) or tokenizer.init_kwargs.get("_commit_hash")
+    model = None
+    if revision_lock is None:
+        model = AutoModelForCausalLM.from_pretrained(model_id, revision=requested_revision,
+            torch_dtype=torch.float32, attn_implementation="sdpa", trust_remote_code=False).to("cuda")
+    resolved_revision = (revision_lock["revision"] if revision_lock else
+        getattr(model.config, "_commit_hash", None) or tokenizer.init_kwargs.get("_commit_hash"))
     if not resolved_revision:
         raise ValueError("STUDENT_REVISION_UNRESOLVED: refuse to run without recording the resolved model commit")
     lock = {"model": model_id, "revision": resolved_revision}
@@ -806,8 +943,10 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
     encoded_val = [_sft_tokenized_example(tokenizer, row, max_sequence_length) for row in validation_rows]
     base_sha = stable_digest({"model": model_id, "revision": resolved_revision,
                               "tokenizer_chat_template": tokenizer.chat_template,
-                              "train": [{"prompt_id": r["prompt_id"], "response": r["response"]} for r in train_rows],
-                              "validation": [{"prompt_id": r["prompt_id"], "response": r["response"]} for r in validation_rows]})
+                              "train": [{"prompt_id": r["prompt_id"], "prompt": r["prompt"],
+                                         "response": r["response"]} for r in train_rows],
+                              "validation": [{"prompt_id": r["prompt_id"], "prompt": r["prompt"],
+                                              "response": r["response"]} for r in validation_rows]})
     sft_dir = out / "sft" / arm
     sft_dir.mkdir(parents=True, exist_ok=True)
     source_commit = _git_head(root)
@@ -818,28 +957,49 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
                     "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]},
                 "loss": "response-only standard next-token cross entropy", "objective_excludes_teacher_logits": True,
                 "source_data_sha256": base_sha, "max_sequence_length": max_sequence_length,
-                "code_sha256": sha256_file(Path(__file__)),
-                "cli_sha256": sha256_file(Path(__file__).with_name("main_radioactive_sar.py"))}
-    _stage_identity(sft_dir, identity)
+                "teacher_responses_sha256": sha256_file(out / "generation" / arm / "responses.jsonl"),
+                "training_protocol": "text_only_lora_response_ce_v1"}
+    reuse_stage = _stage_identity(sft_dir, identity)
     completion = sft_dir / "complete.json"
     if completion.exists():
-        result = json.loads(completion.read_text(encoding="utf-8"))
-        if result.get("identity") != identity or not _adapter_manifest_matches(_adapter_directory(sft_dir, result), result):
-            raise ValueError("SFT_COMPLETION_CHECKSUM_MISMATCH")
-        return result
+        try:
+            result = json.loads(completion.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            result = None
+        if (result is not None and reuse_stage
+                and _resume_identity(result.get("identity")) == _resume_identity(identity)
+                and _adapter_manifest_matches(_adapter_directory(sft_dir, result), result)):
+            metrics_path = sft_dir / "metrics.json"
+            try:
+                metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                metrics = None
+            if metrics != result: atomic_json(metrics_path, result)
+            return result
+    if model is None:
+        model = AutoModelForCausalLM.from_pretrained(model_id, revision=resolved_revision,
+            torch_dtype=torch.float32, attn_implementation="sdpa", trust_remote_code=False).to("cuda")
+        loaded_revision = getattr(model.config, "_commit_hash", None)
+        if loaded_revision and loaded_revision != resolved_revision:
+            raise ValueError("STUDENT_REVISION_LOCK_MISMATCH: loaded model differs from recorded commit")
     model.requires_grad_(False)
     lora_config = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, bias="none",
         task_type="CAUSAL_LM", target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
                                                 "gate_proj", "up_proj", "down_proj"])
     checkpoint_root = sft_dir / "checkpoints"
+    previous_serials = []
+    for path in checkpoint_root.glob("resume_*"):
+        try: previous_serials.append(int(path.name.removeprefix("resume_")))
+        except ValueError: continue
     checkpoint = load_latest_sft_checkpoint(checkpoint_root, identity)
     if checkpoint:
         checkpoint_path, progress = checkpoint
+        progress["serial"] = max(int(progress.get("serial", 0)), max(previous_serials, default=0))
         model = PeftModel.from_pretrained(model, str(checkpoint_path / "adapter"), is_trainable=True)
     else:
         checkpoint_path = None
         model = get_peft_model(model, lora_config)
-        progress = {"serial": 0, "cursor": 0, "global_step": 0,
+        progress = {"serial": max(previous_serials, default=0), "cursor": 0, "global_step": 0,
                     "order": list(range(len(encoded_train))), "train_losses": [],
                     "best_validation_CE": None, "best_checkpoint_serial": None}
         random.Random(seed).shuffle(progress["order"])
@@ -897,8 +1057,34 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
             checkpoint_path = save_sft_checkpoint(root, checkpoint_root, model, optimizer, progress, identity)
     best_serial = progress.get("best_checkpoint_serial")
     if best_serial is None: raise RuntimeError("SFT_BEST_VALIDATION_CHECKPOINT_MISSING")
-    adapter_dir = checkpoint_root / f"resume_{int(best_serial):08d}" / "adapter"
-    if not adapter_dir.is_dir(): raise RuntimeError("SFT_BEST_VALIDATION_ADAPTER_MISSING")
+    best_checkpoint = checkpoint_root / f"resume_{int(best_serial):08d}"
+    checkpoint_meta = _verified_sft_checkpoint(best_checkpoint, identity)
+    if checkpoint_meta is None:
+        latest = load_latest_sft_checkpoint(checkpoint_root, identity)
+        if latest is None: raise RuntimeError("SFT_NO_VALID_CHECKPOINT_TO_FINALIZE")
+        latest_path, latest_progress = latest
+        model.eval()
+        latest_validation_losses = []
+        with torch.inference_mode():
+            for example in encoded_val:
+                ids = torch.tensor([example["input_ids"]], dtype=torch.long, device="cuda")
+                labels = torch.tensor([example["labels"]], dtype=torch.long, device="cuda")
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    value = model(input_ids=ids, attention_mask=torch.ones_like(ids), labels=labels,
+                                  use_cache=False).loss
+                latest_validation_losses.append(float(value))
+        progress["best_validation_CE"] = sum(latest_validation_losses) / len(latest_validation_losses)
+        progress["best_checkpoint_serial"] = int(latest_progress["serial"])
+        best_serial = progress["best_checkpoint_serial"]
+        best_checkpoint = latest_path
+        checkpoint_meta = latest_progress
+    adapter_dir = best_checkpoint / "adapter"
+    checkpoint_adapter_files = {name.removeprefix("adapter/"): digest
+                                for name, digest in checkpoint_meta.get("files", {}).items()
+                                if name.startswith("adapter/")}
+    if (not adapter_dir.is_dir() or _directory_manifest(adapter_dir) != checkpoint_adapter_files
+            or not (adapter_dir / "adapter_model.safetensors").is_file()):
+        raise RuntimeError("SFT_BEST_VALIDATION_ADAPTER_INVALID")
     tokenizer.save_pretrained(sft_dir / "tokenizer")
     adapter_file = adapter_dir / "adapter_model.safetensors"
     result = {"status": "SFT_COMPLETE", "arm": arm, "identity": identity,
@@ -913,6 +1099,7 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
         "precision": "FP32 base and LoRA master weights; BF16 autocast", "resolved_revision": resolved_revision}
     atomic_json(sft_dir / "metrics.json", result)
     atomic_json(completion, result)
+    _commit_stage_identity(sft_dir, identity)
     del model, tokenizer, optimizer
     gc.collect(); torch.cuda.empty_cache()
     return result
@@ -935,23 +1122,21 @@ def _run_student_generation(root: Path, out: Path, arm: str, prompts: list[dict]
         "eval_prompts_sha256": sha256_file(out / "cohorts" / "evaluation.jsonl"),
         "model": model_id, "revision": revision,
         "klrd_rs_source_commit": _git_head(root),
-        "sar_source_sha256": sha256_file(Path(__file__)),
-        "cli_sha256": sha256_file(Path(__file__).with_name("main_radioactive_sar.py")),
-        "sampling": {"temperature": .8, "top_p": 1., "top_k": 0, "max_new_tokens": 512}}
+        "sampling": {"temperature": .8, "top_p": 1., "top_k": 0, "max_new_tokens": 512,
+                     "seed_base": 2026120305, "phase": 0, "seed_protocol": "student-eval-common"}}
     _stage_identity(student_dir, identity)
+    marker_digests = _stage_marker_digests(student_dir, identity)
+    current_marker_digest = stable_digest(identity)
     records = {}
     for start in range(0, len(prompts), batch_size):
         number = start // batch_size
         path, marker = student_dir / f"batch_{number:05d}.jsonl", student_dir / f"batch_{number:05d}.complete.json"
         batch = prompts[start:start + batch_size]
         ids = [str(row["prompt_id"]) for row in batch]
-        if path.exists() or marker.exists():
-            if not path.is_file() or not marker.is_file(): raise ValueError(f"INCOMPLETE_STUDENT_BATCH: {path}")
-            saved = json.loads(marker.read_text(encoding="utf-8"))
-            batch_rows = read_jsonl(path)
-            if (saved.get("sha256") != sha256_file(path) or saved.get("prompt_ids") != ids
-                    or saved.get("identity") != stable_digest(identity)):
-                raise ValueError(f"STUDENT_BATCH_CHECKSUM_OR_ID_MISMATCH: {path}")
+        batch_rows = _reusable_jsonl_batch(path, marker, ids, marker_digests,
+                                           current_marker_digest,
+                                           expected_prompts=[row["prompt"] for row in batch])
+        if batch_rows is not None:
             records.update({str(row["prompt_id"]): row for row in batch_rows})
             continue
         if "model" not in locals():
@@ -1006,6 +1191,7 @@ def _run_student_generation(root: Path, out: Path, arm: str, prompts: list[dict]
     receipt = {"status": "STUDENT_GENERATION_COMPLETE", "identity": identity,
                "count": len(ordered), "responses_sha256": sha256_file(response_path)}
     atomic_json(student_dir / "complete.json", receipt)
+    _commit_stage_identity(student_dir, identity)
     return ordered, receipt
 
 
@@ -1051,29 +1237,37 @@ def run_evaluate(repo_root: str | Path, output: str | Path, arm: str) -> dict[st
     score_identity = {"student_responses_sha256": student_receipt["responses_sha256"],
         "teacher_readout_hash": verifier_hash, "frozen_receipt_sha256": frozen["receipt_sha256"],
         "klrd_rs_source_commit": _git_head(root),
-        "sar_source_sha256": sha256_file(Path(__file__)),
-        "cli_sha256": sha256_file(Path(__file__).with_name("main_radioactive_sar.py")),
-        "verifier": "KLRD SphericalBlackBoxVerifier; text-only Qwen retokenization"}
+        "verifier": "KLRD SphericalBlackBoxVerifier; text-only Qwen retokenization",
+        "verifier_protocol": "klrd_sphere_p_text_v1"}
     _stage_identity(score_dir, score_identity)
+    marker_digests = _stage_marker_digests(score_dir, score_identity)
+    current_marker_digest = stable_digest(score_identity)
     vectors, token_counts = [], []
     for start in range(0, len(student_rows), 8):
         number = start // 8
         path, marker = score_dir / f"batch_{number:05d}.npz", score_dir / f"batch_{number:05d}.complete.json"
         rows = student_rows[start:start + 8]
         ids = [row["prompt_id"] for row in rows]
-        if path.exists() or marker.exists():
-            if not path.is_file() or not marker.is_file(): raise ValueError(f"INCOMPLETE_SCORE_BATCH: {path}")
-            check = json.loads(marker.read_text(encoding="utf-8"))
-            if (check.get("sha256") != sha256_file(path) or check.get("prompt_ids") != ids
-                    or check.get("identity") != stable_digest(score_identity)):
-                raise ValueError(f"SCORE_BATCH_CHECKSUM_OR_ID_MISMATCH: {path}")
-            with np.load(path, allow_pickle=False) as cache:
-                values, counts = cache["vectors"], cache["eligible_tokens"]
-        else:
+        reused = False
+        if path.is_file() and marker.is_file():
+            try:
+                check = json.loads(marker.read_text(encoding="utf-8"))
+                if (check.get("sha256") == sha256_file(path) and check.get("prompt_ids") == ids
+                        and check.get("identity") in marker_digests):
+                    with np.load(path, allow_pickle=False) as cache:
+                        values, counts = cache["vectors"], cache["eligible_tokens"]
+                        cached_ids = cache["prompt_ids"].astype(str).tolist()
+                    reused = (cached_ids == ids and values.shape == (len(rows), 32)
+                              and counts.shape == (len(rows),) and np.isfinite(values).all())
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+                reused = False
+        if not reused:
             values, counts = verifier.score_text_batch(rows)
             _write_npz(path, vectors=values, eligible_tokens=counts, prompt_ids=np.asarray(ids, dtype=str))
             atomic_json(marker, {"sha256": sha256_file(path), "prompt_ids": ids,
                                  "identity": stable_digest(score_identity)})
+        elif check.get("identity") != current_marker_digest:
+            atomic_json(marker, dict(check, identity=current_marker_digest))
         vectors.extend(values); token_counts.extend(counts)
     vectors = np.asarray(vectors, dtype=np.float64)
     token_counts = np.asarray(token_counts, dtype=np.int64)
@@ -1106,6 +1300,7 @@ def run_evaluate(repo_root: str | Path, output: str | Path, arm: str) -> dict[st
         "summary_sha256": sha256_file(score_dir / "summary.json"),
         "vectors_sha256": stable_digest(vectors.tolist()), "token_count": int(token_counts.sum())}
     atomic_json(score_dir / "complete.json", receipt)
+    _commit_stage_identity(score_dir, score_identity)
     del verifier, teacher_adapter, readout
     gc.collect(); torch.cuda.empty_cache()
     return result
@@ -1116,93 +1311,210 @@ def run_report(output: str | Path, repo_root: str | Path | None = None) -> dict[
     _ensure_klrd_import(repo_root)
     from klrd_rs.e2.utility import text_quality
     out = Path(output).resolve()
-    arms = ("clean", "klrd", "sar", "random_gate")
-    summaries = {}
-    for arm in arms:
-        item = {"arm": arm}
-        generation_path = out / "generation" / arm / "responses.jsonl"
-        if generation_path.is_file():
-            generation_receipt_path = out / "generation" / arm / "complete.json"
-            if not generation_receipt_path.is_file(): raise ValueError(f"REPORT_INCOMPLETE_GENERATION: {arm}")
-            generation_receipt = json.loads(generation_receipt_path.read_text(encoding="utf-8"))
-            generation_identity_path = out / "generation" / arm / "identity.json"
-            generation_identity = json.loads(generation_identity_path.read_text(encoding="utf-8")) if generation_identity_path.is_file() else None
-            if (generation_receipt.get("status") != "GENERATION_COMPLETE" or generation_receipt.get("arm") != arm
-                    or generation_receipt.get("identity") != generation_identity
-                    or generation_receipt.get("responses_sha256") != sha256_file(generation_path)):
-                raise ValueError(f"REPORT_GENERATION_RECEIPT_MISMATCH: {arm}")
-            rows = read_jsonl(generation_path)
-            kls = [sample["KL_q_p0"] for row in rows for sample in row.get("KL_samples", [])]
-            weights = [sample["w"] for row in rows for sample in row.get("w_samples", [])]
-            nll = [value for row in rows for value in row.get("clean_teacher_NLL_token_samples", [])]
-            entropy = [sample["clean_entropy"] for row in rows for sample in row.get("clean_entropy_samples", [])]
-            item["teacher_utility"] = {"responses": len(rows),
-                "mean_visible_tokens": float(np.mean([row.get("visible_token_count", 0) for row in rows])) if rows else 0.,
-                "median_visible_tokens": float(np.median([row.get("visible_token_count", 0) for row in rows])) if rows else 0.,
-                "eos_count": sum(bool(row.get("eos_terminated")) for row in rows),
-                "truncated_count": sum(bool(row.get("truncated")) for row in rows),
-                "roundtrip_mismatch_count": sum(not bool(row.get("roundtrip_equal")) for row in rows),
-                "empty_response_count": sum(not row.get("response", "").strip() for row in rows),
-                "very_short_under5_tokens_count": sum(int(row.get("visible_token_count", 0)) < 5 for row in rows),
-                "severe_repetition_count": sum(text_quality({"response": row.get("response", ""),
-                    "native_visible_tokens": row.get("visible_token_count", 0),
-                    "eos_terminated": row.get("eos_terminated", False),
-                    "max_length_truncated": row.get("truncated", False),
-                    "roundtrip_equal": row.get("roundtrip_equal", False)})["loop"] for row in rows),
-                "visited_prefix_KL_q_p0_mean": float(np.mean(kls)) if kls else None,
-                "visited_prefix_KL_q_p0_p99": float(np.quantile(kls, .99)) if kls else None,
-                "visited_prefix_KL_samples": len(kls),
-                "clean_teacher_NLL_per_generated_token": float(np.mean(nll)) if nll else None,
-                "mean_clean_entropy_on_logged_steps": float(np.mean(entropy)) if entropy else None,
-                "mean_gate_weight_on_logged_steps": float(np.mean(weights)) if weights else None}
-        else: item["teacher_utility"] = {"status": "MISSING_STAGE"}
-        training_path = out / "sft" / arm / "metrics.json"
-        if training_path.is_file():
-            metrics = json.loads(training_path.read_text(encoding="utf-8"))
-            completion_path = out / "sft" / arm / "complete.json"
-            if not completion_path.is_file() or json.loads(completion_path.read_text(encoding="utf-8")) != metrics:
-                raise ValueError(f"REPORT_SFT_RECEIPT_MISMATCH: {arm}")
-            if not _adapter_manifest_matches(_adapter_directory(out / "sft" / arm, metrics), metrics):
-                raise ValueError(f"REPORT_SFT_ADAPTER_CHECKSUM_MISMATCH: {arm}")
-            item["student_utility"] = {"mean_validation_CE": metrics["mean_validation_CE"],
-                "mean_train_CE": metrics["mean_train_CE"], "student_revision": metrics["resolved_revision"]}
-        else: item["student_utility"] = {"status": "MISSING_STAGE"}
-        evaluation_path = out / "scores" / arm / "summary.json"
-        if evaluation_path.is_file():
-            evaluation = json.loads(evaluation_path.read_text(encoding="utf-8"))
-            completion_path = out / "scores" / arm / "complete.json"
-            if not completion_path.is_file(): raise ValueError(f"REPORT_INCOMPLETE_EVALUATION: {arm}")
-            completion = json.loads(completion_path.read_text(encoding="utf-8"))
-            if (completion.get("status") != "EVALUATION_COMPLETE"
-                    or completion.get("identity") != evaluation.get("scoring_identity")
-                    or completion.get("summary_sha256") != sha256_file(evaluation_path)):
-                raise ValueError(f"REPORT_EVALUATION_RECEIPT_MISMATCH: {arm}")
-            evaluation_summary = evaluation["scores"]["summary"]
-            item["student_fingerprint"] = evaluation_summary
-            item["student_generation_utility"] = evaluation.get("student_utility", {"status": "MISSING"})
-        else: item["student_fingerprint"] = {"status": "MISSING_STAGE"}
-        summaries[arm] = item
+    arm = "sar"
+    def read_object(path: Path) -> dict | None:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else None
+        except (OSError, ValueError, TypeError):
+            return None
+
     calibration_path = out / "calibration" / "calibration.json"
-    result = {"schema": "radioactive_sar.report.v1", "status": "REPORT_COMPILED",
+    calibration = {"status": "MISSING_STAGE"}
+    if calibration_path.is_file() and not (out / "calibration" / "identity.pending.json").is_file():
+        try: calibration = _load_verified_calibration(out)
+        except (OSError, ValueError, TypeError, KeyError): calibration = {"status": "INVALID_STAGE"}
+
+    cohort_manifest = read_object(out / "cohorts" / "manifest.json") or {}
+    train_validation_sha = (stable_digest({"train": cohort_manifest.get("train_rows_sha256"),
+        "validation": cohort_manifest.get("validation_rows_sha256")})
+        if cohort_manifest.get("train_rows_sha256") and cohort_manifest.get("validation_rows_sha256") else None)
+    generation_dir = out / "generation" / arm
+    generation_path = generation_dir / "responses.jsonl"
+    generation_receipt = read_object(generation_dir / "complete.json")
+    generation_identity = read_object(generation_dir / "identity.json")
+    teacher_rows = []
+    teacher_complete = False
+    if (generation_path.is_file() and generation_receipt and generation_identity
+            and not (generation_dir / "identity.pending.json").is_file()
+            and calibration.get("status") == "FROZEN"):
+        try:
+            teacher_rows = read_jsonl(generation_path)
+            teacher_complete = (generation_receipt.get("status") == "GENERATION_COMPLETE"
+                and generation_receipt.get("arm") == arm and len(teacher_rows) == 2200
+                and generation_receipt.get("responses") == 2200
+                and generation_receipt.get("responses_sha256") == sha256_file(generation_path)
+                and _resume_identity(generation_receipt.get("identity")) == _resume_identity(generation_identity)
+                and generation_identity.get("calibration_sha256") == sha256_file(calibration_path)
+                and generation_identity.get("frozen_receipt_sha256") == calibration.get("source", {}).get("receipt_sha256")
+                and generation_identity.get("train_validation_sha256") == train_validation_sha)
+        except (OSError, ValueError, TypeError):
+            teacher_complete = False
+    if teacher_complete:
+        kls = [sample["KL_q_p0"] for row in teacher_rows for sample in row.get("KL_samples", [])]
+        weights = [sample["w"] for row in teacher_rows for sample in row.get("w_samples", [])]
+        nll = [value for row in teacher_rows for value in row.get("clean_teacher_NLL_token_samples", [])]
+        entropy = [sample["clean_entropy"] for row in teacher_rows for sample in row.get("clean_entropy_samples", [])]
+        teacher_utility = {"status": "COMPLETE", "responses": len(teacher_rows),
+            "responses_path": str(generation_path),
+            "mean_visible_tokens": float(np.mean([row.get("visible_token_count", 0) for row in teacher_rows])),
+            "median_visible_tokens": float(np.median([row.get("visible_token_count", 0) for row in teacher_rows])),
+            "eos_count": sum(bool(row.get("eos_terminated")) for row in teacher_rows),
+            "truncated_count": sum(bool(row.get("truncated")) for row in teacher_rows),
+            "roundtrip_mismatch_count": sum(not bool(row.get("roundtrip_equal")) for row in teacher_rows),
+            "empty_response_count": sum(not row.get("response", "").strip() for row in teacher_rows),
+            "very_short_under5_tokens_count": sum(int(row.get("visible_token_count", 0)) < 5 for row in teacher_rows),
+            "severe_repetition_count": sum(text_quality({"response": row.get("response", ""),
+                "native_visible_tokens": row.get("visible_token_count", 0),
+                "eos_terminated": row.get("eos_terminated", False),
+                "max_length_truncated": row.get("truncated", False),
+                "roundtrip_equal": row.get("roundtrip_equal", False)})["loop"] for row in teacher_rows),
+            "visited_prefix_KL_q_p0_mean": float(np.mean(kls)) if kls else None,
+            "visited_prefix_KL_q_p0_p99": float(np.quantile(kls, .99)) if kls else None,
+            "visited_prefix_KL_samples": len(kls),
+            "clean_teacher_NLL_per_generated_token": float(np.mean(nll)) if nll else None,
+            "mean_clean_entropy_on_logged_steps": float(np.mean(entropy)) if entropy else None,
+            "mean_gate_weight_on_logged_steps": float(np.mean(weights)) if weights else None}
+    else:
+        teacher_utility = {"status": "MISSING_STAGE"}
+
+    sft_dir = out / "sft" / arm
+    sft_result = read_object(sft_dir / "complete.json")
+    sft_metrics = sft_result
+    sft_complete = (sft_result is not None
+        and not (sft_dir / "identity.pending.json").is_file()
+        and sft_result.get("status") == "SFT_COMPLETE"
+        and sft_result.get("train_examples") == 2000 and sft_result.get("validation_examples") == 200
+        and _adapter_manifest_matches(_adapter_directory(sft_dir, sft_result), sft_result)
+            and generation_receipt is not None
+        and sft_result.get("identity", {}).get("teacher_responses_sha256") == generation_receipt.get("responses_sha256"))
+    if sft_complete:
+        metrics_path = sft_dir / "metrics.json"
+        if read_object(metrics_path) != sft_result: atomic_json(metrics_path, sft_result)
+        student_utility = {"status": "COMPLETE", "train_examples": 2000, "validation_examples": 200,
+            "mean_validation_CE": sft_result["mean_validation_CE"],
+            "mean_train_CE": sft_result["mean_train_CE"], "student_revision": sft_result["resolved_revision"],
+            "adapter_path": str(_adapter_directory(sft_dir, sft_result))}
+    else:
+        student_utility = {"status": "MISSING_STAGE"}
+
+    student_dir = out / "student_eval" / arm
+    student_path = student_dir / "responses.jsonl"
+    student_receipt = read_object(student_dir / "complete.json")
+    student_identity = read_object(student_dir / "identity.json")
+    student_rows = []
+    student_complete = False
+    eval_prompts_path = out / "cohorts" / "evaluation.jsonl"
+    if (sft_complete and student_path.is_file() and student_receipt and student_identity
+            and not (student_dir / "identity.pending.json").is_file()):
+        try:
+            student_rows = read_jsonl(student_path)
+            student_complete = (student_receipt.get("status") == "STUDENT_GENERATION_COMPLETE"
+                and student_receipt.get("count") == 1000 and len(student_rows) == 1000
+                and student_receipt.get("responses_sha256") == sha256_file(student_path)
+                and _resume_identity(student_receipt.get("identity")) == _resume_identity(student_identity)
+                and student_identity.get("adapter_sha256") == sft_result.get("adapter_sha256")
+                and student_identity.get("model") == sft_result.get("identity", {}).get("base_model")
+                and student_identity.get("revision") == sft_result.get("resolved_revision")
+                and student_identity.get("eval_prompts_sha256") == sha256_file(eval_prompts_path))
+        except (OSError, ValueError, TypeError):
+            student_complete = False
+    if student_complete:
+        student_generation_utility = {"status": "COMPLETE", "responses": len(student_rows),
+            "responses_path": str(student_path)}
+    else:
+        student_generation_utility = {"status": "MISSING_STAGE"}
+
+    evaluation_path = out / "scores" / arm / "summary.json"
+    evaluation_receipt = read_object(out / "scores" / arm / "complete.json")
+    evaluation = read_object(evaluation_path)
+    group_scores, fingerprint, evaluation_utility = [], {"status": "MISSING_STAGE"}, {"status": "MISSING_STAGE"}
+    if (student_complete and evaluation and evaluation_receipt
+            and not (out / "scores" / arm / "identity.pending.json").is_file()):
+        eval_student_receipt = evaluation.get("student_generation", {})
+        score_identity = evaluation.get("scoring_identity", {})
+        score_complete = (evaluation_receipt.get("status") == "EVALUATION_COMPLETE"
+            and evaluation_receipt.get("summary_sha256") == sha256_file(evaluation_path)
+            and _resume_identity(evaluation_receipt.get("identity")) == _resume_identity(score_identity)
+            and evaluation_receipt.get("identity", {}).get("student_responses_sha256") == student_receipt.get("responses_sha256")
+            and eval_student_receipt.get("responses_sha256") == student_receipt.get("responses_sha256")
+            and _resume_identity(eval_student_receipt.get("identity")) == _resume_identity(student_receipt.get("identity")))
+        score_complete = score_complete and score_identity.get("frozen_receipt_sha256") == calibration.get("source", {}).get("receipt_sha256")
+        if score_complete:
+            fingerprint = evaluation.get("scores", {}).get("summary", [])
+            group_scores = evaluation.get("scores", {}).get("groups", [])
+            evaluation_utility = evaluation.get("student_utility", {"status": "MISSING"})
+    item = {"arm": arm, "teacher_utility": teacher_utility, "student_utility": student_utility,
+        "student_generation_utility": student_generation_utility, "student_responses": len(student_rows) if student_complete else 0,
+        "student_fingerprint": fingerprint, "student_group_scores": group_scores,
+        "student_evaluation_utility": evaluation_utility}
+
+    fingerprint_rows = item["student_fingerprint"]
+    expected_summary = {(q, alpha, role) for q in (20, 50, 100, 1000)
+                        for alpha in (.01, .0001) for role in ("correct", "wrong")}
+    fingerprint_ready = (isinstance(fingerprint_rows, list)
+        and {(row.get("Q"), row.get("alpha"), row.get("key_role")) for row in fingerprint_rows} == expected_summary)
+    student_generation_ready = (item.get("student_responses") == 1000
+                                and item["student_generation_utility"].get("status") != "MISSING_STAGE")
+    stages = {"sar_calibration": "COMPLETE" if calibration.get("status") == "FROZEN" else "MISSING_STAGE",
+        "teacher_sar_generation": "COMPLETE" if item["teacher_utility"].get("status") == "COMPLETE" else "MISSING_STAGE",
+        "student_sft": "COMPLETE" if item["student_utility"].get("status") == "COMPLETE" else "MISSING_STAGE",
+        "student_free_generation": "COMPLETE" if student_generation_ready else "MISSING_STAGE",
+        "spherical_verification": "COMPLETE" if fingerprint_ready else "MISSING_STAGE"}
+    report_complete = all(value == "COMPLETE" for value in stages.values())
+    result = {"schema": "radioactive_sar.report.v1", "status": "REPORT_COMPILED" if report_complete else "REPORT_INCOMPLETE",
         "interpretation": "Descriptive fixed-checkpoint results; alpha is the key-randomization null level, not a universal fixed-key FPR or population TPR.",
-        "calibration": _load_verified_calibration(out) if calibration_path.is_file() else {"status": "MISSING_STAGE"},
-        "arms": summaries}
+        "calibration": calibration, "stages": stages, "arms": {arm: item}}
     report_dir = out / "report"
     atomic_json(report_dir / "summary.json", result)
-    lines = ["# SAR V1 experiment report", "",
-        "Results are descriptive for the evaluated checkpoints. Spherical p-values use KLRD's key-randomization null; they are not a guarantee for every fixed key.", "",
-        "SAR's context allocation is a teacher-only logit-space hypothesis. Text-only Llama SFT may not preserve that signal.", "",
-        "| Arm | Teacher mean/p99 visited KL | Student validation CE | Q=100 correct-key detection @ .01 | Wrong-key detections @ .01 |", "|---|---:|---:|---:|---:|"]
-    for arm, value in summaries.items():
-        teacher = value["teacher_utility"]
-        kl = (f"{teacher.get('visited_prefix_KL_q_p0_mean')} / {teacher.get('visited_prefix_KL_q_p0_p99')}"
-              if teacher.get("status") != "MISSING_STAGE" else "missing")
-        ce = value["student_utility"].get("mean_validation_CE", "missing")
-        fp = value["student_fingerprint"]
-        q100 = next((row for row in fp if row.get("Q") == 100 and row.get("alpha") == .01 and row.get("key_role") == "correct"), None) if isinstance(fp, list) else None
-        wrong = [row for row in fp if row.get("Q") == 100 and row.get("alpha") == .01 and row.get("key_role") == "wrong"] if isinstance(fp, list) else []
-        lines.append(f"| {arm} | {kl} | {ce} | {q100.get('detections', 'missing') if q100 else 'missing'} / {q100.get('groups', '—') if q100 else '—'} | {sum(row.get('detections', 0) for row in wrong)} / {sum(row.get('groups', 0) for row in wrong)} |")
-    lines += ["", "No claim of SAR superiority is made unless teacher utility is comparable and disjoint-group student results support it while clean/wrong-key controls remain appropriate.", ""]
+    calibration_metrics = "missing"
+    if calibration.get("status") == "FROZEN":
+        kl = calibration.get("sar_KL", {})
+        calibration_metrics = (f"lambda={calibration.get('lambda_sar')}; mean KL={kl.get('mean_KL_q_p0')}; "
+                               f"p99 KL={kl.get('p99_KL_q_p0')}")
+    lines = ["# SAR V1 demo report", "", f"Overall status: **{result['status']}**", "",
+        "## Stage status", "", "| Stage | Status |", "|---|---|"]
+    lines.extend(f"| {name} | {status} |" for name, status in stages.items())
+    lines += ["", "## SAR calibration", "", calibration_metrics, "",
+        "## Teacher generation and student training", "",
+        f"Teacher utility: `{json.dumps(item['teacher_utility'], ensure_ascii=False)}`", "",
+        f"Student SFT: `{json.dumps(item['student_utility'], ensure_ascii=False)}`", "",
+        f"Student free-generation utility: `{json.dumps(item['student_generation_utility'], ensure_ascii=False)}`", "",
+        "## Student spherical verification", "",
+        "Results are descriptive for this fixed key/checkpoint. Each Q uses disjoint groups; Q=1,000 is one pilot group, not a general TPR estimate.", "",
+        "| Q | Group | Key | p-value | -log10(p) | cosine | p≤0.01 | p≤0.0001 |", "|---:|---|---|---:|---:|---:|:---:|:---:|"]
+    group_scores = item["student_group_scores"]
+    if group_scores:
+        for row in group_scores:
+            if row.get("key_role") != "correct": continue
+            lines.append(f"| {row['Q']} | {row['group_id']} | {row['key_role']} | {row['p_value']:.6g} | "
+                f"{row['minus_log10_p']:.4f} | {row['cosine']:.6g} | "
+                f"{'yes' if row['p_value'] <= .01 else 'no'} | {'yes' if row['p_value'] <= .0001 else 'no'} |")
+    else:
+        lines.append("| — | — | — | — | — | — | — | — |")
+    lines += ["", "### Detection fractions by Q", "",
+        "| Q | Correct key groups | Correct @.01 | Correct @.0001 | Wrong-key controls @.01 | Wrong-key controls @.0001 |", "|---:|---:|---:|---:|---:|---:|"]
+    def fraction(count: int, total: int) -> str:
+        return f"{count}/{total} ({count / total:.3f})" if total else "pending"
+    if group_scores:
+        for q in (20, 50, 100, 1000):
+            rows = [row for row in group_scores if row.get("Q") == q]
+            correct = [row for row in rows if row.get("key_role") == "correct"]
+            wrong = [row for row in rows if row.get("key_role") == "wrong"]
+            total_keys = len({row.get("key_index") for row in wrong})
+            denominator = len(correct)
+            c01 = sum(row["p_value"] <= .01 for row in correct)
+            c0001 = sum(row["p_value"] <= .0001 for row in correct)
+            wden = len(wrong)
+            w01 = sum(row["p_value"] <= .01 for row in wrong)
+            w0001 = sum(row["p_value"] <= .0001 for row in wrong)
+            lines.append(f"| {q} | {denominator} | {fraction(c01, denominator)} | "
+                f"{fraction(c0001, denominator)} | "
+                f"{fraction(w01, wden)} ({total_keys} wrong keys) | "
+                f"{fraction(w0001, wden)} ({total_keys} wrong keys) |")
+    else:
+        for q in (20, 50, 100, 1000): lines.append(f"| {q} | 0 | pending | pending | pending | pending |")
+    lines += ["", "The p-value is KLRD's existing spherical `sphere_p` over Qwen-retokenized student text. No threshold was fitted on teacher text.", ""]
     report_dir.mkdir(parents=True, exist_ok=True)
     (report_dir / "summary.md").write_text("\n".join(lines), encoding="utf-8")
     return result
@@ -1239,18 +1551,21 @@ def run_generation(repo_root: str | Path, output: str | Path, arm: str,
     config = E2Config()
     source_commit = inspect_source(root)["source_commit"]
     if source_commit is None: raise ValueError("KLRD_RS_SOURCE_COMMIT_UNRESOLVED: run inspect on a valid Git checkout")
+    cohort_manifest = json.loads((out / "cohorts" / "manifest.json").read_text(encoding="utf-8"))
     identity = {"arm": arm, "source_commit": source_commit, "frozen_receipt_sha256": frozen["receipt_sha256"],
                 "calibration_sha256": sha256_file(calibration_path) if requires_sar_calibration(arm) else None,
-                "cohort_manifest_sha256":
-                    sha256_file(out / "cohorts" / "manifest.json"),
-                "sar_source_sha256": {name: sha256_file(Path(__file__).with_name(name))
-                    for name in ("sar_core.py", "sar_pipeline.py")},
-                "cli_sha256": sha256_file(Path(__file__).with_name("main_radioactive_sar.py")),
+                "train_validation_sha256": stable_digest({"train": cohort_manifest["train_rows_sha256"],
+                    "validation": cohort_manifest["validation_rows_sha256"]}),
+                "sar_method": "contextual_rotation_gate_v1" if arm == "sar" else arm,
                 "sampling": {"tau": config.tau, "top_p": 1.0, "top_k": 0,
-                             "max_new_tokens": 512, "kl_stride": config.kl_stride}}
+                             "max_new_tokens": 512, "kl_stride": config.kl_stride,
+                             "generation_seed": config.generation_seed, "phase": 0,
+                             "seed_protocol": "sar-v1-common"}}
     generation_dir = out / "generation" / arm
     generation_dir.mkdir(parents=True, exist_ok=True)
     _stage_identity(generation_dir, identity)
+    marker_digests = _stage_marker_digests(generation_dir, identity)
+    current_marker_digest = stable_digest(identity)
     records_by_id = {}
     batch_size = max(1, min(2, config.batch_size))
     for start in range(0, len(rows), batch_size):
@@ -1259,14 +1574,10 @@ def run_generation(repo_root: str | Path, output: str | Path, arm: str,
         marker_path = batch_path.with_suffix(".complete.json")
         expected_rows = rows[start:start + batch_size]
         expected_ids = [str(row["prompt_id"]) for row in expected_rows]
-        if batch_path.exists() or marker_path.exists():
-            if not batch_path.is_file() or not marker_path.is_file():
-                raise ValueError(f"INCOMPLETE_GENERATION_BATCH: {batch_path}")
-            marker = json.loads(marker_path.read_text(encoding="utf-8"))
-            saved_rows = read_jsonl(batch_path)
-            if (marker.get("sha256") != sha256_file(batch_path) or marker.get("prompt_ids") != expected_ids
-                    or marker.get("identity") != stable_digest(identity)):
-                raise ValueError(f"GENERATION_BATCH_CHECKSUM_OR_ID_MISMATCH: {batch_path}")
+        saved_rows = _reusable_jsonl_batch(batch_path, marker_path, expected_ids, marker_digests,
+                                           current_marker_digest, arm,
+                                           [row["prompt"] for row in expected_rows])
+        if saved_rows is not None:
             for row in saved_rows: records_by_id[str(row["prompt_id"])] = row
             continue
 
@@ -1392,6 +1703,7 @@ def run_generation(repo_root: str | Path, output: str | Path, arm: str,
                "identity": identity, "responses_sha256": sha256_file(response_path),
                "prompt_ids_sha256": stable_digest([row["prompt_id"] for row in ordered])}
     atomic_json(generation_dir / "complete.json", receipt)
+    _commit_stage_identity(generation_dir, identity)
     return receipt
 
 
@@ -1429,7 +1741,7 @@ def _evaluate_contextual_kl(readout: Any, residuals: Any, directions: Any, weigh
 
 
 def run_calibration(repo_root: str | Path, output: str | Path) -> dict[str, Any]:
-    """Calibrate SAR and randomized-gate lambdas against the frozen E1 contexts."""
+    """Calibrate the SAR lambda against the frozen E1 contexts."""
     root, out = Path(repo_root).resolve(), Path(output).resolve()
     frozen, residuals, calibration_keys, source_identity = _calibration_artifacts(root)
     import numpy as np
@@ -1442,27 +1754,20 @@ def run_calibration(repo_root: str | Path, output: str | Path) -> dict[str, Any]
     calibration_dir = out / "calibration"
     calibration_dir.mkdir(parents=True, exist_ok=True)
     identity = {"source": source_identity, "source_commit": inspect_source(root)["source_commit"],
-        "sar_core_sha256": sha256_file(Path(__file__).with_name("sar_core.py")),
-        "sar_pipeline_sha256": sha256_file(Path(__file__)),
-        "cli_sha256": sha256_file(Path(__file__).with_name("main_radioactive_sar.py")),
         "calibration_keys": len(calibration_keys),
         "calibration_contexts": len(residuals), "mean_KL_target": .005, "p99_KL_max": .05,
-        "random_gate_seed": 2026120301, "lambda_max": 2.0}
+        "lambda_max": 2.0, "sar_method": "contextual_rotation_gate_v1"}
     if identity["source_commit"] is None:
         raise ValueError("KLRD_RS_SOURCE_COMMIT_UNRESOLVED: refuse to calibrate without pinning checkout")
-    identity_path = calibration_dir / "identity.json"
-    if identity_path.exists():
-        verify_run_identity(json.loads(identity_path.read_text(encoding="utf-8")), identity)
-    atomic_json(identity_path, identity)
+    reusable = _stage_identity(calibration_dir, identity)
     calibration_path = calibration_dir / "calibration.json"
     distribution_path = calibration_dir / "private_distribution.npz"
-    if calibration_path.exists() or distribution_path.exists():
-        if not calibration_path.is_file() or not distribution_path.is_file():
-            raise ValueError("INCOMPLETE_CALIBRATION_ARTIFACTS: preserve them for inspection; use a new run folder")
-        cached = _load_verified_calibration(out)
-        if cached.get("identity") != identity:
-            raise ValueError("CALIBRATION_CHECKSUM_OR_IDENTITY_MISMATCH")
-        return cached
+    if reusable and calibration_path.is_file() and distribution_path.is_file():
+        try:
+            cached = _load_verified_calibration(out)
+            if _resume_identity(cached.get("identity")) == _resume_identity(identity): return cached
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+            pass
 
     if not torch.cuda.is_available():
         raise RuntimeError("GPU_UNAVAILABLE: calibration requires the frozen Qwen FP32 readout; no CPU substitute")
@@ -1484,7 +1789,6 @@ def run_calibration(repo_root: str | Path, output: str | Path) -> dict[str, Any]
     a_values, b_values = np.asarray(all_a), np.asarray(all_b)
     reference = fit_gate_reference(a_values.reshape(-1), b_values.reshape(-1))
     weights = np.asarray(context_strength(a_values, b_values, reference["r_ref"], reference["a_floor"]))
-    random_values = np.random.default_rng(2026120301).choice(weights.reshape(-1), size=weights.size, replace=True).reshape(weights.shape)
 
     def calibrate(gate_weights):
         trace = []
@@ -1501,7 +1805,6 @@ def run_calibration(repo_root: str | Path, output: str | Path) -> dict[str, Any]
         return float(value), search_trace, final
 
     sar_lambda, sar_trace, sar_kl = calibrate(weights)
-    random_lambda, random_trace, random_kl = calibrate(random_values)
     result = {
         "schema": "radioactive_sar.calibration.v1", "status": "FROZEN",
         "identity": identity,
@@ -1515,20 +1818,17 @@ def run_calibration(repo_root: str | Path, output: str | Path) -> dict[str, Any]
         "weight_clamp": [0.5, 2.0], "gate_definition": "w=clamp((b/a)/r_ref,0.5,2.0); invalid w=1",
         "a": _describe(a_values), "b": _describe(b_values),
         "r": _describe(np.divide(b_values, a_values, out=np.full_like(b_values, np.nan), where=a_values > reference["a_floor"])),
-        "w": _describe(weights), "random_gate_w": _describe(random_values),
+        "w": _describe(weights),
         "lambda_sar": sar_lambda, "sar_KL": sar_kl, "sar_search_trace": sar_trace,
-        "lambda_random_gate": random_lambda, "random_gate_KL": random_kl,
-        "random_gate_search_trace": random_trace,
         "KL_direction": "KL(q||p0)", "mean_KL_target": 0.005, "p99_KL_max": 0.05,
-        "random_gate_seed": 2026120301,
         "policy": "SAR is a teacher-only logit-space allocation hypothesis; no student detectability tuning.",
     }
-    _write_npz(distribution_path, a=a_values, b=b_values, w_sar=weights,
-               w_random_gate=random_values)
+    _write_npz(distribution_path, a=a_values, b=b_values, w_sar=weights)
     result["private_distribution_sha256"] = sha256_file(distribution_path)
     atomic_json(calibration_path, result)
     result["calibration_sha256"] = sha256_file(calibration_dir / "calibration.json")
     atomic_json(calibration_dir / "calibration.receipt.json", result)
+    _commit_stage_identity(calibration_dir, identity)
     del adapter, readout
     gc.collect()
     if torch.cuda.is_available(): torch.cuda.empty_cache()
