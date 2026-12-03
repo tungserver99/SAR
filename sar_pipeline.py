@@ -7,6 +7,7 @@ import json
 import os
 import gc
 import sys
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any
@@ -27,11 +28,33 @@ def stable_digest(value: Any) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _format_duration(seconds: float) -> str:
+    total_seconds = max(0, int(seconds))
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours: return f"{hours}h{minutes:02d}m"
+    if minutes: return f"{minutes}m{seconds:02d}s"
+    return f"{seconds}s"
+
+
 def _log_progress(stage: str, current: int | None = None, total: int | None = None,
-                  detail: str | None = None) -> None:
+                  detail: str | None = None, started_at: float | None = None,
+                  completed_before: int = 0) -> None:
     position = f" {current}/{total}" if current is not None and total is not None else ""
     suffix = f": {detail}" if detail else ""
-    print(f"[SAR] {stage}{position}{suffix}", file=sys.stderr, flush=True)
+    timing = ""
+    if started_at is not None and current is not None and total is not None:
+        elapsed = max(0.0, time.monotonic() - started_at)
+        units_done = current - completed_before
+        units_remaining = max(0, total - current)
+        if units_remaining == 0:
+            timing = f" | elapsed {_format_duration(elapsed)}, ETA ~0s"
+        elif units_done > 0:
+            eta = elapsed / units_done * units_remaining
+            timing = f" | elapsed {_format_duration(elapsed)}, ETA ~{_format_duration(eta)}"
+        else:
+            timing = " | ETA pending first completed unit"
+    print(f"[SAR] {stage}{position}{suffix}{timing}", file=sys.stderr, flush=True)
 
 
 def atomic_json(path: str | Path, value: Any) -> None:
@@ -1028,6 +1051,8 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
     model.train()
     order = progress["order"]
     total_steps = (len(order) + 15) // 16
+    training_started = time.monotonic()
+    starting_step = int(progress["global_step"])
     _log_progress("Llama text-only SFT", detail=(
         f"resuming at optimizer step {progress['global_step']}/{total_steps}"))
     for start in range(int(progress["cursor"]), len(order), 16):
@@ -1050,7 +1075,8 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
         progress["cursor"] = start + len(batch_ids)
         mean_batch_loss = sum(progress["train_losses"][-len(batch_ids):]) / len(batch_ids)
         _log_progress("Llama text-only SFT step", progress["global_step"], total_steps,
-                      f"batch loss={mean_batch_loss:.4f}")
+                      f"batch loss={mean_batch_loss:.4f}", started_at=training_started,
+                      completed_before=starting_step)
         if progress["global_step"] % 25 == 0 or progress["cursor"] == len(order):
             model.eval()
             checkpoint_val_losses = []
@@ -1064,7 +1090,9 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
                                       use_cache=False).loss
                     checkpoint_val_losses.append(float(value))
             checkpoint_val = sum(checkpoint_val_losses) / len(checkpoint_val_losses)
-            _log_progress("SFT validation", detail=f"mean CE={checkpoint_val:.4f}")
+            _log_progress("SFT validation", progress["global_step"], total_steps,
+                          f"mean CE={checkpoint_val:.4f}", started_at=training_started,
+                          completed_before=starting_step)
             next_serial = int(progress["serial"]) + 1
             if progress["best_validation_CE"] is None or checkpoint_val < progress["best_validation_CE"]:
                 progress["best_validation_CE"] = checkpoint_val
@@ -1144,19 +1172,24 @@ def _run_student_generation(root: Path, out: Path, arm: str, prompts: list[dict]
     marker_digests = _stage_marker_digests(student_dir, identity)
     current_marker_digest = stable_digest(identity)
     records = {}
+    cached_batches = 0
+    generation_started = time.monotonic()
     for start in range(0, len(prompts), batch_size):
         number = start // batch_size
         total_batches = (len(prompts) + batch_size - 1) // batch_size
         path, marker = student_dir / f"batch_{number:05d}.jsonl", student_dir / f"batch_{number:05d}.complete.json"
         batch = prompts[start:start + batch_size]
         ids = [str(row["prompt_id"]) for row in batch]
-        _log_progress("Student free generation", number + 1, total_batches, "batch started")
+        _log_progress("Student free generation", number, total_batches, "batch started",
+                      started_at=generation_started, completed_before=cached_batches)
         batch_rows = _reusable_jsonl_batch(path, marker, ids, marker_digests,
                                            current_marker_digest,
                                            expected_prompts=[row["prompt"] for row in batch])
         if batch_rows is not None:
             records.update({str(row["prompt_id"]): row for row in batch_rows})
-            _log_progress("Student free generation", number + 1, total_batches, "valid batch reused")
+            cached_batches += 1
+            _log_progress("Student free generation", number + 1, total_batches, "valid batch reused",
+                          started_at=generation_started, completed_before=cached_batches)
             continue
         if "model" not in locals():
             tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision,
@@ -1201,7 +1234,8 @@ def _run_student_generation(root: Path, out: Path, arm: str, prompts: list[dict]
         atomic_jsonl(path, batch_result)
         atomic_json(marker, {"sha256": sha256_file(path), "prompt_ids": ids, "identity": stable_digest(identity)})
         records.update({str(row["prompt_id"]): row for row in batch_result})
-        _log_progress("Student free generation", number + 1, total_batches, "batch complete")
+        _log_progress("Student free generation", number + 1, total_batches, "batch complete",
+                      started_at=generation_started, completed_before=cached_batches)
     if "model" in locals():
         del model, tokenizer
         gc.collect(); torch.cuda.empty_cache()
@@ -1265,9 +1299,12 @@ def run_evaluate(repo_root: str | Path, output: str | Path, arm: str) -> dict[st
     current_marker_digest = stable_digest(score_identity)
     vectors, token_counts = [], []
     total_score_batches = (len(student_rows) + 7) // 8
+    cached_score_batches = 0
+    scoring_started = time.monotonic()
     for start in range(0, len(student_rows), 8):
         number = start // 8
-        _log_progress("Spherical verification", number + 1, total_score_batches, "score batch started")
+        _log_progress("Spherical verification", number, total_score_batches, "score batch started",
+                      started_at=scoring_started, completed_before=cached_score_batches)
         path, marker = score_dir / f"batch_{number:05d}.npz", score_dir / f"batch_{number:05d}.complete.json"
         rows = student_rows[start:start + 8]
         ids = [row["prompt_id"] for row in rows]
@@ -1292,8 +1329,10 @@ def run_evaluate(repo_root: str | Path, output: str | Path, arm: str) -> dict[st
         elif check.get("identity") != current_marker_digest:
             atomic_json(marker, dict(check, identity=current_marker_digest))
         vectors.extend(values); token_counts.extend(counts)
+        if reused: cached_score_batches += 1
         _log_progress("Spherical verification", number + 1, total_score_batches,
-                      "valid score batch reused" if reused else "score batch complete")
+                      "valid score batch reused" if reused else "score batch complete",
+                      started_at=scoring_started, completed_before=cached_score_batches)
     vectors = np.asarray(vectors, dtype=np.float64)
     token_counts = np.asarray(token_counts, dtype=np.int64)
     if vectors.shape != (len(student_rows), 32) or len(token_counts) != len(student_rows) or not np.isfinite(vectors).all():
@@ -1594,9 +1633,12 @@ def run_generation(repo_root: str | Path, output: str | Path, arm: str,
     records_by_id = {}
     batch_size = max(1, min(2, config.batch_size))
     total_batches = (len(rows) + batch_size - 1) // batch_size
+    cached_batches = 0
+    generation_started = time.monotonic()
     for start in range(0, len(rows), batch_size):
         batch_index = start // batch_size
-        _log_progress("Teacher SAR generation", batch_index + 1, total_batches, "batch started")
+        _log_progress("Teacher SAR generation", batch_index, total_batches, "batch started",
+                      started_at=generation_started, completed_before=cached_batches)
         batch_path = generation_dir / f"batch_{batch_index:05d}.jsonl"
         marker_path = batch_path.with_suffix(".complete.json")
         expected_rows = rows[start:start + batch_size]
@@ -1606,7 +1648,9 @@ def run_generation(repo_root: str | Path, output: str | Path, arm: str,
                                            [row["prompt"] for row in expected_rows])
         if saved_rows is not None:
             for row in saved_rows: records_by_id[str(row["prompt_id"])] = row
-            _log_progress("Teacher SAR generation", batch_index + 1, total_batches, "valid batch reused")
+            cached_batches += 1
+            _log_progress("Teacher SAR generation", batch_index + 1, total_batches, "valid batch reused",
+                          started_at=generation_started, completed_before=cached_batches)
             continue
 
         # Load E2's clean FP32 model only after all cohort and receipt checks passed.
@@ -1722,7 +1766,8 @@ def run_generation(repo_root: str | Path, output: str | Path, arm: str,
         atomic_json(marker_path, {"sha256": sha256_file(batch_path), "prompt_ids": expected_ids,
                                   "identity": stable_digest(identity)})
         _log_progress("Teacher SAR generation", batch_index + 1, total_batches,
-                      f"batch complete; {min(start + len(expected_rows), len(rows))}/{len(rows)} responses")
+                      f"batch complete; {min(start + len(expected_rows), len(rows))}/{len(rows)} responses",
+                      started_at=generation_started, completed_before=cached_batches)
     if "adapter" in locals():
         del sampler, engine, adapter
         gc.collect(); torch.cuda.empty_cache()
@@ -1810,6 +1855,7 @@ def run_calibration(repo_root: str | Path, output: str | Path) -> dict[str, Any]
     _log_progress("SAR calibration", detail="readout ready; computing 32-key context statistics")
     directions_np = np.asarray([frozen["L"] @ key for key in calibration_keys], dtype=np.float64)
     all_a, all_b = [], []
+    contexts_started = time.monotonic()
     for direction_index, direction in enumerate(directions_np, 1):
         per_a, per_b = [], []
         for start in range(0, len(residuals), 4):
@@ -1820,21 +1866,24 @@ def run_calibration(repo_root: str | Path, output: str | Path) -> dict[str, Any]
             per_a.extend(stats["a"].double().cpu().tolist())
             per_b.extend(stats["b"].double().cpu().tolist())
         all_a.append(per_a); all_b.append(per_b)
-        _log_progress("SAR calibration context statistics", direction_index, len(directions_np), "key complete")
+        _log_progress("SAR calibration context statistics", direction_index, len(directions_np),
+                      "key complete", started_at=contexts_started)
     a_values, b_values = np.asarray(all_a), np.asarray(all_b)
     reference = fit_gate_reference(a_values.reshape(-1), b_values.reshape(-1))
     weights = np.asarray(context_strength(a_values, b_values, reference["r_ref"], reference["a_floor"]))
 
     def calibrate(gate_weights):
         trace = []
+        search_started = time.monotonic()
         def evaluate(value):
             values = _evaluate_contextual_kl(readout, residuals, directions_np, gate_weights,
                                              value, readout.weight.device, chunk=4)
             x = np.asarray(values, dtype=np.float64)
             trace.append({"lambda": float(value), "mean_KL_q_p0": float(x.mean()),
                           "p99_KL_q_p0": float(np.quantile(x, .99))})
-            _log_progress("SAR lambda search", len(trace), detail=(
-                f"lambda={value:.6g}, mean KL={x.mean():.6g}, p99 KL={np.quantile(x, .99):.6g}"))
+            _log_progress("SAR lambda search", len(trace), 24, (
+                f"lambda={value:.6g}, mean KL={x.mean():.6g}, p99 KL={np.quantile(x, .99):.6g}"),
+                started_at=search_started)
             return values
         value, search_trace = choose_lambda(evaluate, target=.005, p99_max=.05,
                                             max_lambda=2.0, iterations=24)

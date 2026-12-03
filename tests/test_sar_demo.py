@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 from sar_pipeline import (_commit_stage_identity, _reusable_jsonl_batch, _stage_identity, _stage_marker_digests,
                           _log_progress, atomic_json, load_latest_sft_checkpoint, run_report,
@@ -11,11 +12,12 @@ from sar_pipeline import (_commit_stage_identity, _reusable_jsonl_batch, _stage_
 
 
 class SarDemoTests(unittest.TestCase):
-    def test_progress_log_is_flushed_and_reports_batch_position(self):
+    def test_progress_log_includes_eta_from_completed_steps(self):
         output = io.StringIO()
-        with redirect_stderr(output):
-            _log_progress("Teacher SAR generation", 3, 1100, "batch complete")
-        self.assertEqual(output.getvalue(), "[SAR] Teacher SAR generation 3/1100: batch complete\n")
+        with patch("time.monotonic", return_value=160), redirect_stderr(output):
+            _log_progress("Teacher SAR generation", 2, 5, "batch complete", started_at=100)
+        self.assertEqual(output.getvalue(),
+            "[SAR] Teacher SAR generation 2/5: batch complete | elapsed 1m00s, ETA ~1m30s\n")
 
     def test_launcher_runs_only_the_sar_pipeline(self):
         root = Path(__file__).resolve().parent.parent
