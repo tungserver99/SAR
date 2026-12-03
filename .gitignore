@@ -1,0 +1,26 @@
+# Python bytecode and test/tool caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local Python environments and credentials
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+
+# SAR experiment outputs and temporary atomic-write files
+radioactive_sar_runs/
+*.tmp
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/
