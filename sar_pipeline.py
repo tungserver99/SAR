@@ -788,12 +788,10 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
     requested_revision = revision_lock["revision"] if revision_lock else profile["revision"]
     seed = 2026120303
     torch.manual_seed(seed); torch.cuda.manual_seed_all(seed); random.seed(seed)
-    os.environ["HF_HUB_OFFLINE"] = "1"
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=requested_revision,
-                                              trust_remote_code=False, local_files_only=True)
+                                              trust_remote_code=False)
     model = AutoModelForCausalLM.from_pretrained(model_id, revision=requested_revision,
-        torch_dtype=torch.float32, attn_implementation="sdpa", trust_remote_code=False,
-        local_files_only=True).to("cuda")
+        torch_dtype=torch.float32, attn_implementation="sdpa", trust_remote_code=False).to("cuda")
     resolved_revision = getattr(model.config, "_commit_hash", None) or tokenizer.init_kwargs.get("_commit_hash")
     if not resolved_revision:
         raise ValueError("STUDENT_REVISION_UNRESOLVED: refuse to run without recording the resolved model commit")
@@ -957,11 +955,10 @@ def _run_student_generation(root: Path, out: Path, arm: str, prompts: list[dict]
             records.update({str(row["prompt_id"]): row for row in batch_rows})
             continue
         if "model" not in locals():
-            os.environ["HF_HUB_OFFLINE"] = "1"
-            tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision, local_files_only=True,
+            tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision,
                                                        trust_remote_code=False)
             model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision,
-                torch_dtype=torch.float32, attn_implementation="sdpa", local_files_only=True,
+                torch_dtype=torch.float32, attn_implementation="sdpa",
                 trust_remote_code=False).to("cuda").eval()
             if model.config.model_type != "llama": raise ValueError("STUDENT_ARCHITECTURE_MISMATCH: expected Llama")
             model = PeftModel.from_pretrained(model, str(_adapter_directory(out / "sft" / arm, sft_result)), is_trainable=False)
@@ -1044,7 +1041,6 @@ def run_evaluate(repo_root: str | Path, output: str | Path, arm: str) -> dict[st
     student_rows, student_receipt = _run_student_generation(root, out, arm, prompts,
         sft_result["identity"], sft_result)
     frozen = load_frozen_source(root)
-    os.environ["HF_HUB_OFFLINE"] = "1"
     teacher_adapter = E2ModelAdapter(E2Config())
     readout = teacher_adapter.readout(frozen["P"], frozen["Q"])
     verifier_hash = _verify_teacher_readout(root, teacher_adapter, readout)
@@ -1276,7 +1272,6 @@ def run_generation(repo_root: str | Path, output: str | Path, arm: str,
 
         # Load E2's clean FP32 model only after all cohort and receipt checks passed.
         if "sampler" not in locals():
-            os.environ["HF_HUB_OFFLINE"] = "1"
             adapter = E2ModelAdapter(config)
             engine = adapter.readout(frozen["P"], frozen["Q"])
             _verify_teacher_readout(root, adapter, engine)
@@ -1471,7 +1466,6 @@ def run_calibration(repo_root: str | Path, output: str | Path) -> dict[str, Any]
 
     if not torch.cuda.is_available():
         raise RuntimeError("GPU_UNAVAILABLE: calibration requires the frozen Qwen FP32 readout; no CPU substitute")
-    os.environ["HF_HUB_OFFLINE"] = "1"
     adapter = E2ModelAdapter(E2Config())
     readout = adapter.readout(frozen["P"], frozen["Q"])
     readout_hash = _verify_teacher_readout(root, adapter, readout)

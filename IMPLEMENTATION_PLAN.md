@@ -75,7 +75,7 @@
 **Files:**
 - Create: `run_radioactive_sar.sh`
 
-- [x] Add an argument-checked sequential launcher with no environment installation, Python executable path, or automatic network calls; prompt defaults are explicit and receipt-verified.
+- [x] Add an argument-checked sequential launcher with no environment installation or Python executable path; model loading may fetch missing Hugging Face snapshots, and prompt defaults are explicit and receipt-verified.
 - [x] Validate shell syntax and assert it dispatches each stage in order.
 
 ### Task 5: Final review and user run commands

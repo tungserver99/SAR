@@ -20,7 +20,7 @@ From this directory on the server, run:
 bash run_radioactive_sar.sh
 ```
 
-The launcher runs `inspect`, SAR calibration, teacher generation for `clean`, `klrd`, `sar`, and `random_gate`, one text-only Llama SFT per arm, student evaluation, then report generation. It does not install packages or select a Python executable. It expects the caller's Python environment and local model cache to be ready; the model stages run offline. No sibling KLRD-RS folder is needed on the server.
+The launcher runs `inspect`, SAR calibration, teacher generation for `clean`, `klrd`, `sar`, and `random_gate`, one text-only Llama SFT per arm, student evaluation, then report generation. It does not install packages or select a Python executable. Transformers downloads any missing model snapshot from Hugging Face when a model stage first loads it; the server needs network access. The student model `meta-llama/Llama-3.2-3B-Instruct` is gated, so accept its Hugging Face access terms and authenticate on the server (for example, with `hf auth login` or `HF_TOKEN`). The teacher revision is pinned; the student's first resolved revision is recorded and shared across arms. No sibling KLRD-RS folder is needed on the server.
 
 By default, the pipeline uses receipt-verified E3 pilot train/validation prompts and frozen E2 group-0 evaluation prompts. Optional first and second arguments provide custom 2,200-row training/validation JSONL and 1,000-row evaluation JSONL. A third argument selects the output directory, which must remain under `radioactive_sar_runs/` in this repository.
 
