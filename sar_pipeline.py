@@ -936,6 +936,267 @@ def _teacher_verification_markdown(result: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _select_diagnostic_student_prompts(training_rows: list[dict[str, Any]], count: int = 200) -> list[dict[str, Any]]:
+    if count < 1 or len(training_rows) < count:
+        raise ValueError(f"DIAGNOSIS_TRAIN_PROMPT_COUNT: need {count}, found {len(training_rows)}")
+    return [{"prompt_id": str(row["prompt_id"]), "prompt": row["prompt"]}
+            for row in training_rows[:count]]
+
+
+def _summarize_fingerprint(scores: dict[str, Any], budgets: tuple[int, ...]) -> dict[str, Any]:
+    import numpy as np
+
+    groups = scores.get("groups", [])
+    result = []
+    for q in budgets:
+        correct = [row for row in groups if row.get("Q") == q and row.get("key_role") == "correct"]
+        wrong = [row for row in groups if row.get("Q") == q and row.get("key_role") == "wrong"]
+        def key_summary(rows: list[dict[str, Any]], include_tokens: bool = False) -> dict[str, Any]:
+            if not rows:
+                return {"groups": 0, "detections_alpha_0_01": 0, "detection_fraction_alpha_0_01": None,
+                        "detections_alpha_0_0001": 0, "detection_fraction_alpha_0_0001": None}
+            summary = {"groups": len(rows),
+                "detections_alpha_0_01": sum(row["p_value"] <= .01 for row in rows),
+                "detection_fraction_alpha_0_01": sum(row["p_value"] <= .01 for row in rows) / len(rows),
+                "detections_alpha_0_0001": sum(row["p_value"] <= .0001 for row in rows),
+                "detection_fraction_alpha_0_0001": sum(row["p_value"] <= .0001 for row in rows) / len(rows),
+                "p_value_median": float(np.median([row["p_value"] for row in rows])),
+                "minus_log10_p_median": float(np.median([row["minus_log10_p"] for row in rows])),
+                "cosine_median": float(np.median([row["cosine"] for row in rows]))}
+            if include_tokens:
+                summary["eligible_tokens_median"] = float(np.median([row["eligible_tokens"] for row in rows]))
+            else:
+                summary["wrong_key_count"] = len({row["key_index"] for row in rows})
+            return summary
+        item = {"Q": int(q), "correct_key": key_summary(correct, include_tokens=True),
+                "wrong_keys": key_summary(wrong)}
+        if len(correct) == 1:
+            item["correct_group"] = correct[0]
+        result.append(item)
+    return {"budgets": result}
+
+
+def _response_ce_metrics(loss_sum: float, token_count: int) -> dict[str, Any]:
+    import math
+    if token_count < 1 or not math.isfinite(loss_sum):
+        raise ValueError("INVALID_RESPONSE_CE_TOTALS")
+    mean = loss_sum / token_count
+    return {"mean_token_ce": mean, "perplexity": math.exp(mean), "tokens": int(token_count)}
+
+
+def _response_token_cross_entropy(model: Any, examples: list[dict[str, list[int]]], device: str = "cuda",
+                                  label: str = "Validation response CE") -> dict[str, Any]:
+    import torch
+    import torch.nn.functional as F
+
+    loss_sum, token_count = 0.0, 0
+    started = time.monotonic()
+    model.eval()
+    with torch.inference_mode():
+        for index, example in enumerate(examples):
+            ids = torch.tensor([example["input_ids"]], dtype=torch.long, device=device)
+            labels = torch.tensor([example["labels"]], dtype=torch.long, device=device)
+            output = model(input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False)
+            logits = output.logits[:, :-1, :].float().contiguous()
+            targets = labels[:, 1:].contiguous()
+            count = int((targets != -100).sum().item())
+            if count < 1:
+                raise ValueError("VALIDATION_EXAMPLE_HAS_NO_RESPONSE_TOKENS")
+            batch_loss = F.cross_entropy(logits.view(-1, logits.shape[-1]), targets.view(-1),
+                                         ignore_index=-100, reduction="sum")
+            loss_sum += float(batch_loss.item())
+            token_count += count
+            del output, logits, targets, batch_loss, ids, labels
+            if (index + 1) % 10 == 0 or index + 1 == len(examples):
+                _log_progress(label, index + 1, len(examples), "validation examples scored", started_at=started)
+    return _response_ce_metrics(loss_sum, token_count)
+
+
+def _diagnosis_conclusion(training_p_value: float, heldout_p_value: float,
+                          ce_improvement: float) -> dict[str, Any]:
+    if training_p_value <= .01 and heldout_p_value > .01:
+        pattern = "TRAIN_DETECTED_HELDOUT_NOT_DETECTED"
+        fingerprint = "Fingerprint is detected on the selected training-prompt generations but not on held-out results; this is compatible with limited generalization."
+    elif training_p_value <= .01 and heldout_p_value <= .01:
+        pattern = "TRAIN_AND_HELDOUT_DETECTED"
+        fingerprint = "Fingerprint is detected in both the selected training-prompt generations and held-out results."
+    elif training_p_value > .01:
+        pattern = "NOT_DETECTED_ON_TRAINING_PROMPTS"
+        fingerprint = "Fingerprint is not detected on the selected training-prompt generations at alpha=0.01."
+    else:
+        pattern = "INCONCLUSIVE"
+        fingerprint = "The saved results do not support a clear train-versus-held-out fingerprint pattern."
+    if ce_improvement > 0:
+        fit_pattern = "VALIDATION_CE_IMPROVED_AFTER_SFT"
+        fit = "Validation token-mean CE decreased after SFT, indicating better prediction of these teacher response texts; CE improvement does not establish fingerprint learning."
+    else:
+        fit_pattern = "VALIDATION_CE_NOT_IMPROVED_AFTER_SFT"
+        fit = "Validation token-mean CE did not decrease after SFT, which is consistent with weak general fit to these teacher response texts but does not establish the cause."
+    return {"fingerprint_pattern": pattern, "sft_fit_pattern": fit_pattern,
+            "fingerprint_interpretation": fingerprint,
+            "sft_fit_interpretation": fit,
+            "limitations": "Q=200 training and Q=1000 held-out each have one aggregate group; these are descriptive pilot results and do not establish a causal mechanism."}
+
+
+def _diagnosis_markdown(result: dict[str, Any]) -> str:
+    lines = ["# SAR student diagnosis", "", "## Fingerprint results", "",
+        "| Data | Q | Correct-key p (median group) | -log10(p) (median group) | Cosine (median) | Eligible tokens (median) | Detected @.01 | Detected @.0001 | Wrong-key @.01 | Wrong-key @.0001 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    datasets = (("SAR teacher train (saved)", result["teacher_fingerprint"]),
+                ("Student self-generation on train prompts", result["student_training_fingerprint"]),
+                ("Student held-out (saved)", result["student_heldout_fingerprint"]))
+    for name, section in datasets:
+        for item in section["budgets"]:
+            q, correct, wrong = item["Q"], item["correct_key"], item["wrong_keys"]
+            row = item.get("correct_group")
+            p_value = row["p_value"] if row else correct.get("p_value_median")
+            minus_log = row["minus_log10_p"] if row else correct.get("minus_log10_p_median")
+            cosine = row["cosine"] if row else correct.get("cosine_median")
+            eligible = row["eligible_tokens"] if row else correct.get("eligible_tokens_median")
+            lines.append(f"| {name} | {q} | {p_value:.8g} | {minus_log:.5f} | {cosine:.8g} | {eligible:.0f} | "
+                f"{correct['detection_fraction_alpha_0_01']:.3f} | {correct['detection_fraction_alpha_0_0001']:.3f} | "
+                f"{wrong['detection_fraction_alpha_0_01']:.3f} | {wrong['detection_fraction_alpha_0_0001']:.3f} |")
+    ce = result["validation_response_ce"]
+    lines += ["", "## Validation response-only CE", "",
+        "| Model | Mean CE / token | Perplexity | Response tokens |", "|---|---:|---:|---:|"]
+    for model_name in ("base", "after_sft"):
+        metrics = ce[model_name]
+        lines.append(f"| {model_name} | {metrics['mean_token_ce']:.6f} | {metrics['perplexity']:.6f} | {metrics['tokens']} |")
+    lines += ["", f"CE improvement (base − after SFT): **{ce['improvement_ce']:.6f} nats/token** "
+        f"({ce['improvement_fraction']:.2%}).", "", "## Interpretation", "",
+        result["interpretation"]["fingerprint_interpretation"],
+        result["interpretation"]["sft_fit_interpretation"], result["interpretation"]["limitations"], ""]
+    return "\n".join(lines)
+
+
+def run_diagnose(repo_root: str | Path, output: str | Path) -> dict[str, Any]:
+    import numpy as np
+    import torch
+    root, out = Path(repo_root).resolve(), Path(output).resolve()
+    sft_dir = out / "sft" / "sar"
+    sft_result_path = sft_dir / "complete.json"
+    teacher_path = out / "scores" / "teacher_sar" / "summary.json"
+    heldout_path = out / "scores" / "sar" / "summary.json"
+    for required in (sft_result_path, teacher_path, heldout_path):
+        if not required.is_file():
+            raise ValueError(f"DIAGNOSIS_INPUT_MISSING: {required}")
+    sft_result = json.loads(sft_result_path.read_text(encoding="utf-8"))
+    teacher_saved = json.loads(teacher_path.read_text(encoding="utf-8"))
+    heldout_saved = json.loads(heldout_path.read_text(encoding="utf-8"))
+    if sft_result.get("status") != "SFT_COMPLETE" or sft_result.get("arm") != "sar":
+        raise ValueError("DIAGNOSIS_SFT_COMPLETION_INVALID")
+    if teacher_saved.get("status") != "TEACHER_VERIFICATION_COMPLETE":
+        raise ValueError("DIAGNOSIS_TEACHER_VERIFICATION_MISSING")
+    if heldout_saved.get("status") != "EVALUATION_COMPLETE" or heldout_saved.get("arm") != "sar":
+        raise ValueError("DIAGNOSIS_HELDOUT_EVALUATION_MISSING")
+    if not _adapter_manifest_matches(_adapter_directory(sft_dir, sft_result), sft_result):
+        raise ValueError("DIAGNOSIS_SFT_ADAPTER_INVALID")
+    revision_lock_path = out / "provenance" / "student_model.json"
+    if not revision_lock_path.is_file() or json.loads(revision_lock_path.read_text(encoding="utf-8")) != {
+            "model": sft_result.get("identity", {}).get("base_model"),
+            "revision": sft_result.get("resolved_revision")}:
+        raise ValueError("DIAGNOSIS_STUDENT_REVISION_LOCK_MISMATCH")
+    train_rows, validation_rows = _load_training_rows(out, "sar")
+    if len(train_rows) != 2000 or len(validation_rows) != 200:
+        raise ValueError(f"DIAGNOSIS_COHORT_SIZE_MISMATCH: train={len(train_rows)}, validation={len(validation_rows)}")
+    prompts = _select_diagnostic_student_prompts(train_rows, count=200)
+    if not torch.cuda.is_available():
+        raise RuntimeError("GPU_UNAVAILABLE: student diagnosis requires the server GPU")
+
+    _ensure_klrd_import(root)
+    from klrd_rs.e2.config import E2Config
+    from klrd_rs.e2.sampler import E2ModelAdapter
+    from klrd_rs.e2.verifier import SphericalBlackBoxVerifier
+    from klrd_rs.e2.analysis import wrong_indices
+
+    _log_progress("Diagnosis student generation", detail="generating on first 200 train prompts")
+    student_rows, _ = _run_student_generation(root, out, "sar", prompts,
+        sft_result["identity"], sft_result, batch_size=8, stage_name="student_diagnosis")
+    if any("response" not in row or "prompt" not in row for row in student_rows):
+        raise ValueError("DIAGNOSIS_STUDENT_GENERATION_INCOMPLETE")
+
+    _log_progress("Diagnosis spherical verification", detail="loading frozen Qwen verifier")
+    frozen = load_frozen_source(root)
+    teacher_adapter = E2ModelAdapter(E2Config())
+    readout = teacher_adapter.readout(frozen["P"], frozen["Q"])
+    _verify_teacher_readout(root, teacher_adapter, readout)
+    verifier = SphericalBlackBoxVerifier(teacher_adapter.model, teacher_adapter.tokenizer,
+        readout, frozen["L"], chunk_size=64)
+    vectors, token_counts = [], []
+    score_batches = (len(student_rows) + 7) // 8
+    score_started = time.monotonic()
+    for number, start in enumerate(range(0, len(student_rows), 8)):
+        _log_progress("Diagnosis spherical verification", number, score_batches, "text-only score batch started",
+                      started_at=score_started)
+        values, counts = verifier.score_text_batch(student_rows[start:start + 8])
+        vectors.extend(values)
+        token_counts.extend(counts)
+        _log_progress("Diagnosis spherical verification", number + 1, score_batches,
+            f"scored {min(start + 8, len(student_rows))}/{len(student_rows)} responses", started_at=score_started)
+    vectors = np.asarray(vectors, dtype=np.float64)
+    token_counts = np.asarray(token_counts, dtype=np.int64)
+    if vectors.shape != (200, 32) or token_counts.shape != (200,) or not np.isfinite(vectors).all():
+        raise ValueError("DIAGNOSIS_STUDENT_SCORE_SHAPE_INVALID")
+    student_table = aggregate_sar_scores(student_rows, vectors, frozen["bank"],
+        budgets=(20, 50, 100, 200), key_indices=[0] + list(wrong_indices(0)),
+        token_counts=token_counts, repo_root=root)
+    student_training = _summarize_fingerprint(student_table, (20, 50, 100, 200))
+    del verifier, teacher_adapter, readout
+    gc.collect(); torch.cuda.empty_cache()
+
+    profile = _student_profile(root)
+    model_id, revision = profile["model_id"], sft_result["resolved_revision"]
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from peft import PeftModel
+    tokenizer_path = sft_dir / "tokenizer"
+    if not tokenizer_path.is_dir():
+        raise ValueError(f"DIAGNOSIS_SFT_TOKENIZER_MISSING: {tokenizer_path}")
+    tokenizer = AutoTokenizer.from_pretrained(str(tokenizer_path), trust_remote_code=False)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    encoded_validation = [_sft_tokenized_example(tokenizer, row) for row in validation_rows]
+    _log_progress("Diagnosis validation CE", detail="loading pinned Llama base weights")
+    model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision,
+        torch_dtype=torch.float32, attn_implementation="sdpa", trust_remote_code=False).to("cuda").eval()
+    if model.config.model_type != "llama":
+        raise ValueError("DIAGNOSIS_STUDENT_ARCHITECTURE_MISMATCH")
+    model.requires_grad_(False)
+    ce_base = _response_token_cross_entropy(model, encoded_validation, label="Base Llama validation CE")
+    _log_progress("Diagnosis validation CE", detail="loading saved SAR LoRA adapter")
+    model = PeftModel.from_pretrained(model, str(_adapter_directory(sft_dir, sft_result)),
+                                      is_trainable=False).eval()
+    ce_sft = _response_token_cross_entropy(model, encoded_validation, label="SFT Llama validation CE")
+    if ce_base["tokens"] != ce_sft["tokens"]:
+        raise ValueError("DIAGNOSIS_VALIDATION_TOKEN_COUNTS_DIFFER")
+    improvement = ce_base["mean_token_ce"] - ce_sft["mean_token_ce"]
+    validation_ce = {"samples": len(validation_rows), "base": ce_base, "after_sft": ce_sft,
+        "improvement_ce": improvement,
+        "improvement_fraction": improvement / ce_base["mean_token_ce"] if ce_base["mean_token_ce"] else 0.0,
+        "masking": "same _sft_tokenized_example response-only chat-template masking; token-weighted CE"}
+    del model, tokenizer
+    gc.collect(); torch.cuda.empty_cache()
+
+    teacher_fp = _summarize_fingerprint(teacher_saved.get("scores", {}), (1000,))
+    heldout_fp = _summarize_fingerprint(heldout_saved.get("scores", {}), (1000,))
+    teacher_p = teacher_fp["budgets"][0]["correct_group"]["p_value"]
+    training_p = student_training["budgets"][-1]["correct_group"]["p_value"]
+    heldout_p = heldout_fp["budgets"][0]["correct_group"]["p_value"]
+    result = {"status": "DIAGNOSIS_COMPLETE", "teacher_fingerprint": teacher_fp,
+        "student_training_fingerprint": student_training,
+        "student_heldout_fingerprint": heldout_fp,
+        "student_training_generation": {"responses": len(student_rows),
+            "prompt_selection": "first 200 rows of the saved 2,000-row training cohort, in cohort order",
+            "sampling": {"temperature": .8, "top_p": 1.0, "max_new_tokens": 512}},
+        "validation_response_ce": validation_ce,
+        "interpretation": _diagnosis_conclusion(training_p, heldout_p, improvement)}
+    atomic_json(out / "diagnosis.json", result)
+    path = out / "diagnosis.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(_diagnosis_markdown(result), encoding="utf-8", newline="\n")
+    _log_progress("SAR diagnosis", detail=f"reports saved: {path.name}, diagnosis.json")
+    return result
+
+
 def run_teacher_verification(repo_root: str | Path, output: str | Path) -> dict[str, Any]:
     """Verify saved SAR teacher text with the frozen, text-only KLRD verifier."""
     import numpy as np
@@ -1361,7 +1622,8 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
 
 
 def _run_student_generation(root: Path, out: Path, arm: str, prompts: list[dict], sft_identity: dict,
-                            sft_result: dict, batch_size: int = 8) -> tuple[list[dict], dict]:
+                            sft_result: dict, batch_size: int = 8,
+                            stage_name: str = "student_eval") -> tuple[list[dict], dict]:
     import random
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -1370,11 +1632,13 @@ def _run_student_generation(root: Path, out: Path, arm: str, prompts: list[dict]
 
     profile = _student_profile(root)
     model_id, revision = profile["model_id"], sft_result["resolved_revision"]
-    student_dir = out / "student_eval" / arm
+    student_dir = out / stage_name / arm
     student_dir.mkdir(parents=True, exist_ok=True)
+    prompts_sha = (sha256_file(out / "cohorts" / "evaluation.jsonl") if stage_name == "student_eval"
+                   else stable_digest([{"prompt_id": row["prompt_id"], "prompt": row["prompt"]} for row in prompts]))
     identity = {"arm": arm, "adapter_sha256": sft_result["adapter_sha256"],
         "eval_ids_sha256": stable_digest([row["prompt_id"] for row in prompts]),
-        "eval_prompts_sha256": sha256_file(out / "cohorts" / "evaluation.jsonl"),
+        "eval_prompts_sha256": prompts_sha,
         "model": model_id, "revision": revision,
         "klrd_rs_source_commit": _git_head(root),
         "sampling": {"temperature": .8, "top_p": 1., "top_k": 0, "max_new_tokens": 512,
