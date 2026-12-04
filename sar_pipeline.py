@@ -862,6 +862,33 @@ def _student_profile(repo_root: Path) -> dict[str, Any]:
     return values
 
 
+def _resolve_student_revision(model_id: str, requested_revision: str | None,
+                              model: Any, tokenizer: Any) -> str | None:
+    """Resolve the loaded HF commit, falling back to the cached snapshot directory."""
+    import re
+
+    is_commit = lambda value: isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{40}", value)
+    tokenizer_kwargs = getattr(tokenizer, "init_kwargs", {})
+    candidates = (
+        getattr(getattr(model, "config", None), "_commit_hash", None),
+        getattr(model, "_commit_hash", None),
+        getattr(tokenizer, "_commit_hash", None),
+        tokenizer_kwargs.get("_commit_hash") if isinstance(tokenizer_kwargs, dict) else None,
+    )
+    for candidate in candidates:
+        if is_commit(candidate): return candidate.lower()
+
+    try:
+        from huggingface_hub import try_to_load_from_cache
+        cached_config = try_to_load_from_cache(model_id, "config.json", revision=requested_revision)
+    except (ImportError, OSError, ValueError):
+        cached_config = None
+    if isinstance(cached_config, (str, Path)):
+        snapshot_sha = Path(cached_config).parent.name
+        if is_commit(snapshot_sha): return snapshot_sha.lower()
+    return None
+
+
 def _directory_manifest(directory: Path) -> dict[str, str]:
     return {path.relative_to(directory).as_posix(): sha256_file(path)
             for path in sorted(directory.rglob("*")) if path.is_file()}
@@ -964,7 +991,7 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
         model = AutoModelForCausalLM.from_pretrained(model_id, revision=requested_revision,
             torch_dtype=torch.float32, attn_implementation="sdpa", trust_remote_code=False).to("cuda")
     resolved_revision = (revision_lock["revision"] if revision_lock else
-        getattr(model.config, "_commit_hash", None) or tokenizer.init_kwargs.get("_commit_hash"))
+        _resolve_student_revision(model_id, requested_revision, model, tokenizer))
     if not resolved_revision:
         raise ValueError("STUDENT_REVISION_UNRESOLVED: refuse to run without recording the resolved model commit")
     lock = {"model": model_id, "revision": resolved_revision}

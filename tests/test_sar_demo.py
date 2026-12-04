@@ -4,16 +4,26 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from klrd_rs.e2.config import E2Config
 from sar_pipeline import (_commit_stage_identity, _reusable_jsonl_batch, _stage_identity, _stage_marker_digests,
                           _log_progress, _teacher_generation_batch_size, atomic_json,
-                          load_latest_sft_checkpoint, run_report,
+                          _resolve_student_revision, load_latest_sft_checkpoint, run_report,
                           sha256_file, stable_digest)
 
 
 class SarDemoTests(unittest.TestCase):
+    def test_student_revision_falls_back_to_hugging_face_snapshot_sha(self):
+        revision = "a" * 40
+        cached_config = Path("cache") / "models--meta-llama--Llama-3.2-3B-Instruct" / "snapshots" / revision / "config.json"
+        model = SimpleNamespace(config=SimpleNamespace(_commit_hash=None))
+        tokenizer = SimpleNamespace(init_kwargs={})
+        with patch("huggingface_hub.try_to_load_from_cache", return_value=str(cached_config)):
+            self.assertEqual(_resolve_student_revision(
+                "meta-llama/Llama-3.2-3B-Instruct", None, model, tokenizer), revision)
+
     def test_teacher_generation_uses_configured_batch_size(self):
         self.assertEqual(E2Config().batch_size, 8)
         self.assertEqual(_teacher_generation_batch_size(E2Config()), 8)
