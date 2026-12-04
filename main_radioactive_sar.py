@@ -18,6 +18,7 @@ from sar_pipeline import (
     run_inspect,
     run_report,
     run_sft,
+    run_teacher_verification,
 )
 
 
@@ -41,7 +42,7 @@ def resolve_repo_root(value: str | None) -> Path:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="KLRD-RS SAR V1 radioactive fingerprinting")
     parser.add_argument("--mode", required=True,
-        choices=("inspect", "calibrate", "generate", "sft", "evaluate", "report"))
+        choices=("inspect", "calibrate", "generate", "sft", "evaluate", "report", "verify-teacher"))
     parser.add_argument("--repo-root", "--artifact-root", dest="repo_root",
         help="SAR-local portable artifact bundle; defaults to ./portable_bundle (no KLRD_RS checkout needed)")
     parser.add_argument("--output", help="isolated run directory; default: <SAR folder>/radioactive_sar_runs/pilot_001")
@@ -77,6 +78,8 @@ def run_cli(argv: list[str] | None = None) -> int:
         elif args.mode == "evaluate":
             if not args.arm: parser.error("--mode evaluate requires --arm")
             result = run_evaluate(root, output, args.arm)
+        elif args.mode == "verify-teacher":
+            result = run_teacher_verification(root, output)
         else:
             result = run_report(output, repo_root=root)
         _log_progress(stage_name, detail=f"completed in {time.perf_counter() - started:.1f}s")

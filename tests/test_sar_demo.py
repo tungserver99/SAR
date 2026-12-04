@@ -8,13 +8,65 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from klrd_rs.e2.config import E2Config
+from main_radioactive_sar import build_parser
 from sar_pipeline import (_commit_stage_identity, _reusable_jsonl_batch, _stage_identity, _stage_marker_digests,
                           _log_progress, _teacher_generation_batch_size, atomic_json,
                           _resolve_student_revision, load_latest_sft_checkpoint, run_report,
+                          _load_teacher_verification_rows, _write_teacher_review_zip,
                           sha256_file, stable_digest)
 
 
 class SarDemoTests(unittest.TestCase):
+    def test_cli_accepts_verify_teacher_mode(self):
+        args = build_parser().parse_args(["--mode", "verify-teacher", "--output", "radioactive_sar_runs/pilot_001"])
+        self.assertEqual(args.mode, "verify-teacher")
+        self.assertIsNone(args.arm)
+
+    def test_teacher_verification_joins_first_train_cohort_rows_in_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            (out / "cohorts").mkdir()
+            (out / "generation" / "sar").mkdir(parents=True)
+            (out / "cohorts" / "train.jsonl").write_text(
+                '{"prompt_id":"p2","prompt":"second prompt"}\n'
+                '{"prompt_id":"p1","prompt":"first prompt"}\n'
+                '{"prompt_id":"p3","prompt":"third prompt"}\n', encoding="utf-8")
+            (out / "generation" / "sar" / "responses.jsonl").write_text(
+                '{"prompt_id":"p1","response":"response one"}\n'
+                '{"prompt_id":"p3","prompt":"third prompt","response":"response three"}\n'
+                '{"prompt_id":"p2","response":"response two"}\n', encoding="utf-8")
+
+            rows = _load_teacher_verification_rows(out, limit=2)
+
+            self.assertEqual([row["prompt_id"] for row in rows], ["p2", "p1"])
+            self.assertEqual([row["prompt"] for row in rows], ["second prompt", "first prompt"])
+            self.assertEqual([row["response"] for row in rows], ["response two", "response one"])
+
+    def test_teacher_review_zip_contains_teacher_and_student_summaries_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = (
+                "scores/sar/summary.json", "scores/sar/group_scores.json",
+                "scores/teacher_sar/summary.json", "scores/teacher_sar/group_scores.json",
+                "scores/teacher_sar/summary.md", "generation/sar/responses.jsonl",
+                "sft/sar/checkpoint/adapter_model.safetensors",
+            )
+            for relative in files:
+                path = root / "radioactive_sar_runs" / "pilot_001" / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture", encoding="utf-8")
+
+            archive = _write_teacher_review_zip(root / "radioactive_sar_runs" / "pilot_001",
+                                                archive_path=root / "SAR_pilot_001_review.zip")
+
+            import zipfile
+            with zipfile.ZipFile(archive) as review:
+                names = set(review.namelist())
+            self.assertIn("radioactive_sar_runs/pilot_001/scores/sar/summary.json", names)
+            self.assertIn("radioactive_sar_runs/pilot_001/scores/teacher_sar/summary.md", names)
+            self.assertNotIn("radioactive_sar_runs/pilot_001/generation/sar/responses.jsonl", names)
+            self.assertFalse(any("adapter_model" in name for name in names))
+
     def test_student_revision_falls_back_to_hugging_face_snapshot_sha(self):
         revision = "a" * 40
         cached_config = Path("cache") / "models--meta-llama--Llama-3.2-3B-Instruct" / "snapshots" / revision / "config.json"

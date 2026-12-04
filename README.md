@@ -26,4 +26,15 @@ By default, the pipeline uses receipt-verified E3 pilot train/validation prompts
 
 The portable bundle carries the frozen E1 geometry, calibration keys and strength contexts with their original receipts, E2 group-0 prompts, E3 selection and their provenance files. Missing or changed receipts stop the run. SAR run outputs go under `radioactive_sar_runs/` and are ignored by Git. The default run's final report is `radioactive_sar_runs/pilot_001/report/summary.md` and `summary.json`; teacher/student responses and the resumable LoRA adapter checkpoints are kept in the same `pilot_001/` folder.
 
+## Verify the saved SAR teacher responses
+
+After the pilot has completed student evaluation, verify the teacher fingerprint without rerunning generation, calibration, SFT, or student generation:
+
+```bash
+python main_radioactive_sar.py --mode verify-teacher \
+  --output radioactive_sar_runs/pilot_001
+```
+
+This scores the first 1,000 saved training prompts in cohort order by joining `cohorts/train.jsonl` to `generation/sar/responses.jsonl` on `prompt_id`. It uses the existing frozen E1 geometry and key bank, replays `(prompt, response)` through the unchanged text-only clean-Qwen verifier, and uses `frozen["bank"][0]` as the correct key with the same 20 wrong-key controls as student evaluation. Results are written to `scores/teacher_sar/summary.json`, `group_scores.json`, and `summary.md`. The compact `SAR_pilot_001_review.zip` is rebuilt with teacher and student summaries side by side; raw generations and checkpoints are excluded.
+
 The implementation guide and CPU tests are included here. Tests exercise only small fixtures and do not load models or run GPU inference/training.

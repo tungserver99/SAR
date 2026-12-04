@@ -827,6 +827,186 @@ def aggregate_sar_scores(rows: list[dict], vectors: Any, key_bank: Any,
             "verifier": "unchanged KLRD sphere_p over clean Qwen text replay", "thresholds": [.01, .0001]}
 
 
+def _load_teacher_verification_rows(output: str | Path, limit: int = 1000) -> list[dict[str, Any]]:
+    """Join saved teacher responses to the first train prompts in cohort order."""
+    out = Path(output).resolve()
+    cohort_path = out / "cohorts" / "train.jsonl"
+    response_path = out / "generation" / "sar" / "responses.jsonl"
+    if limit < 1:
+        raise ValueError("TEACHER_VERIFICATION_LIMIT_MUST_BE_POSITIVE")
+    if not cohort_path.is_file():
+        raise ValueError(f"TEACHER_TRAIN_COHORT_MISSING: {cohort_path}")
+    if not response_path.is_file():
+        raise ValueError(f"TEACHER_SAR_RESPONSES_MISSING: {response_path}")
+    cohort_rows = read_jsonl(cohort_path)
+    response_rows = read_jsonl(response_path)
+    if len(cohort_rows) < limit:
+        raise ValueError(f"TEACHER_TRAIN_COHORT_TOO_SMALL: need {limit}, found {len(cohort_rows)}")
+    responses_by_id: dict[str, dict[str, Any]] = {}
+    for row in response_rows:
+        prompt_id = str(row.get("prompt_id", ""))
+        if not prompt_id:
+            raise ValueError("TEACHER_RESPONSE_MISSING_PROMPT_ID")
+        if prompt_id in responses_by_id:
+            raise ValueError(f"DUPLICATE_TEACHER_RESPONSE_PROMPT_ID: {prompt_id}")
+        responses_by_id[prompt_id] = row
+    selected = []
+    for cohort in cohort_rows[:limit]:
+        prompt_id = str(cohort.get("prompt_id", ""))
+        prompt = cohort.get("prompt")
+        if not prompt_id or not isinstance(prompt, str):
+            raise ValueError("INVALID_TEACHER_TRAIN_COHORT_ROW")
+        response = responses_by_id.get(prompt_id)
+        if response is None:
+            raise ValueError(f"TEACHER_RESPONSE_NOT_FOUND_FOR_TRAIN_PROMPT: {prompt_id}")
+        text = response.get("response")
+        if not isinstance(text, str):
+            raise ValueError(f"TEACHER_RESPONSE_TEXT_MISSING: {prompt_id}")
+        selected.append({"prompt_id": prompt_id, "prompt": prompt, "response": text, "arm": "sar"})
+    return selected
+
+
+def _write_teacher_review_zip(output: str | Path, archive_path: str | Path | None = None) -> Path:
+    """Rebuild the compact pilot review archive with student and teacher results."""
+    import zipfile
+
+    out = Path(output).resolve()
+    repo_root = Path(__file__).resolve().parent
+    archive = Path(archive_path).resolve() if archive_path else repo_root / "SAR_pilot_001_review.zip"
+    relative_files = (
+        "report/summary.md", "report/summary.json",
+        "scores/sar/summary.json", "scores/sar/group_scores.json",
+        "scores/teacher_sar/summary.md", "scores/teacher_sar/summary.json",
+        "scores/teacher_sar/group_scores.json",
+        "sft/sar/metrics.json", "calibration/calibration.json",
+    )
+    existing = [(out / relative, f"radioactive_sar_runs/{out.name}/{relative.replace(os.sep, '/')}")
+                for relative in relative_files if (out / relative).is_file()]
+    if not (out / "scores" / "teacher_sar" / "summary.json").is_file():
+        raise ValueError("TEACHER_SUMMARY_REQUIRED_BEFORE_REVIEW_ZIP")
+    if not (out / "scores" / "sar" / "summary.json").is_file():
+        raise ValueError("STUDENT_SUMMARY_REQUIRED_BEFORE_REVIEW_ZIP")
+    temp_archive = archive.with_name(archive.name + ".tmp")
+    with zipfile.ZipFile(temp_archive, "w", compression=zipfile.ZIP_DEFLATED) as review:
+        for path, arcname in existing:
+            review.write(path, arcname)
+    os.replace(temp_archive, archive)
+    return archive
+
+
+def _teacher_verification_markdown(result: dict[str, Any]) -> str:
+    from statistics import median
+
+    scores = result["scores"]
+    correct = [row for row in scores["groups"] if row["key_role"] == "correct"]
+    summary = scores["summary"]
+    lines = ["# SAR teacher fingerprint verification", "",
+        f"Responses scored: **{result['teacher_responses']}** (first train cohort rows, saved cohort order).",
+        "Protocol: `SphericalBlackBoxVerifier.score_text_batch((prompt, response))`; clean Qwen retokenizes response text.",
+        "Correct key: frozen `bank[0]`. No teacher generation, recalibration, student SFT, or student generation was run.", "",
+        "## Correct-key results", "",
+        "| Q | Groups | median p-value | median -log10(p) | median cosine | median eligible tokens | @0.01 | @0.0001 |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for q in (20, 50, 100, 1000):
+        q_rows = [item for item in correct if item["Q"] == q]
+        detections = {(item["Q"], item["alpha"], item["key_role"]): item for item in summary}
+        d01 = detections[(q, .01, "correct")]
+        d0001 = detections[(q, .0001, "correct")]
+        mid = lambda field: median(item[field] for item in q_rows)
+        lines.append(f"| {q} | {d01['groups']} | {mid('p_value'):.8g} | {mid('minus_log10_p'):.5f} | "
+                     f"{mid('cosine'):.8g} | {mid('eligible_tokens')} | "
+                     f"{d01['detection_fraction']:.3f} | {d0001['detection_fraction']:.3f} |")
+    q1000 = next(item for item in correct if item["Q"] == 1000)
+    comparison = result["student_comparison"]
+    lines += ["", "## Whole-cohort comparison", "",
+        f"Teacher correct-key p-value for all 1,000 responses: **{q1000['p_value']:.8g}** "
+        f"(`-log10(p)={q1000['minus_log10_p']:.5f}`, cosine={q1000['cosine']:.8g}, "
+        f"eligible tokens={q1000['eligible_tokens']}).",
+        f"Student reference p-value: **{comparison['reported_student_reference_p_value']}**; "
+        f"saved student result: **{comparison['saved_student_p_value']}**.", "",
+        "## Wrong-key controls", "",
+        "Each Q uses the same 20 wrong keys selected by `wrong_indices(0)` as student evaluation. "
+        "Detection fractions below aggregate all wrong-key/group combinations.", "",
+        "| Q | Wrong-key groups | @0.01 | @0.0001 | median p | median cosine |", "|---:|---:|---:|---:|---:|---:|"]
+    for q in (20, 50, 100, 1000):
+        d01 = next(item for item in summary if item["Q"] == q and item["alpha"] == .01 and item["key_role"] == "wrong")
+        d0001 = next(item for item in summary if item["Q"] == q and item["alpha"] == .0001 and item["key_role"] == "wrong")
+        lines.append(f"| {q} | {d01['groups']} | {d01['detection_fraction']:.3f} | {d0001['detection_fraction']:.3f} | "
+                     f"{d01['median_p_value']:.8g} | {d01['median_cosine']:.8g} |")
+    return "\n".join(lines) + "\n"
+
+
+def run_teacher_verification(repo_root: str | Path, output: str | Path) -> dict[str, Any]:
+    """Verify saved SAR teacher text with the frozen, text-only KLRD verifier."""
+    import numpy as np
+    import torch
+    root, out = Path(repo_root).resolve(), Path(output).resolve()
+    student_summary_path = out / "scores" / "sar" / "summary.json"
+    if not student_summary_path.is_file():
+        raise ValueError(f"STUDENT_EVALUATION_REQUIRED_FOR_COMPARISON: {student_summary_path}")
+    if not torch.cuda.is_available():
+        raise RuntimeError("GPU_UNAVAILABLE: Qwen text verification requires the server GPU")
+    rows = _load_teacher_verification_rows(out, limit=1000)
+    _ensure_klrd_import(root)
+    from klrd_rs.e2.config import E2Config
+    from klrd_rs.e2.sampler import E2ModelAdapter
+    from klrd_rs.e2.verifier import SphericalBlackBoxVerifier
+    from klrd_rs.e2.analysis import wrong_indices
+
+    _log_progress("Teacher SAR verification", detail="loading frozen E1 geometry and clean Qwen verifier")
+    frozen = load_frozen_source(root)
+    adapter = E2ModelAdapter(E2Config())
+    readout = adapter.readout(frozen["P"], frozen["Q"])
+    _verify_teacher_readout(root, adapter, readout)
+    verifier = SphericalBlackBoxVerifier(adapter.model, adapter.tokenizer, readout, frozen["L"], chunk_size=64)
+    vectors, token_counts = [], []
+    batch_size = 8
+    batches = (len(rows) + batch_size - 1) // batch_size
+    scoring_started = time.monotonic()
+    for number, start in enumerate(range(0, len(rows), batch_size)):
+        _log_progress("Teacher SAR verification", number, batches, "text-only score batch started",
+                      started_at=scoring_started)
+        values, counts = verifier.score_text_batch(rows[start:start + batch_size])
+        vectors.extend(values)
+        token_counts.extend(counts)
+        _log_progress("Teacher SAR verification", number + 1, batches,
+                      f"scored {min(start + batch_size, len(rows))}/{len(rows)} responses",
+                      started_at=scoring_started)
+    vectors = np.asarray(vectors, dtype=np.float64)
+    token_counts = np.asarray(token_counts, dtype=np.int64)
+    if vectors.shape != (1000, 32) or token_counts.shape != (1000,) or not np.isfinite(vectors).all():
+        raise ValueError("INVALID_TEACHER_TEXT_SCORE_OUTPUT")
+    table = aggregate_sar_scores(rows, vectors, frozen["bank"], budgets=(20, 50, 100, 1000),
+        key_indices=[0] + list(wrong_indices(0)), token_counts=token_counts, repo_root=root)
+    student_summary = json.loads(student_summary_path.read_text(encoding="utf-8"))
+    student_rows = student_summary.get("scores", {}).get("groups", [])
+    student_correct = next((row for row in student_rows
+        if row.get("Q") == 1000 and row.get("key_role") == "correct"), None)
+    correct_q1000 = next(row for row in table["groups"] if row["Q"] == 1000 and row["key_role"] == "correct")
+    result = {"status": "TEACHER_VERIFICATION_COMPLETE", "arm": "sar",
+        "teacher_responses": len(rows), "selection": "first 1,000 rows of cohorts/train.jsonl in saved cohort order, joined to generation/sar/responses.jsonl by prompt_id",
+        "verifier": "KLRD SphericalBlackBoxVerifier.score_text_batch; clean Qwen text-only retokenization",
+        "correct_key": "frozen bank[0]", "wrong_key_indices": list(wrong_indices(0)),
+        "eligible_tokens_total": int(token_counts.sum()), "scores": table,
+        "student_comparison": {"reported_student_reference_p_value": 0.182806,
+            "saved_student_p_value": student_correct.get("p_value") if student_correct else None,
+            "teacher_p_value": correct_q1000["p_value"]}}
+    score_dir = out / "scores" / "teacher_sar"
+    atomic_json(score_dir / "summary.json", result)
+    atomic_json(score_dir / "group_scores.json", table["groups"])
+    summary_md = _teacher_verification_markdown(result)
+    path = score_dir / "summary.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(summary_md, encoding="utf-8", newline="\n")
+    archive = _write_teacher_review_zip(out)
+    result["review_zip"] = str(archive)
+    atomic_json(score_dir / "summary.json", result)
+    _log_progress("Teacher SAR verification", detail=f"review ZIP updated: {archive.name}")
+    del verifier, adapter, readout
+    gc.collect(); torch.cuda.empty_cache()
+    return result
+
+
 def _sft_tokenized_example(tokenizer: Any, row: dict, max_length: int = 4096) -> dict[str, list[int]]:
     from collections.abc import Mapping
     prompt = tokenizer.apply_chat_template([{"role": "user", "content": row["prompt"]}],
