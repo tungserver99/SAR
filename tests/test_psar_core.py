@@ -6,7 +6,7 @@ import torch
 
 from psar_core import (apply_projected_adjustment, build_projected_carrier,
                        eligible_word_token_ids, full_vocabulary_kl,
-                       projected_validation_metrics)
+                       projected_validation_metrics, choose_feasible_lambda)
 from main_radioactive_sar import build_parser
 
 
@@ -33,6 +33,18 @@ class TinyReadout:
 
 
 class ProjectedSarCoreTests(unittest.TestCase):
+    def test_lambda_can_be_limited_by_p99_before_mean_reaches_95_percent_target(self):
+        base = [0.0038] * 98 + [0.055, 0.055]
+        strength, trace = choose_feasible_lambda(
+            lambda value: [item * value * value for item in base],
+            target=0.005, p99_max=0.05, max_lambda=2.0, iterations=24)
+        values = [item * strength * strength for item in base]
+        self.assertGreater(strength, 0)
+        self.assertLessEqual(sum(values) / len(values), 0.005)
+        self.assertLessEqual(__import__("numpy").quantile(values, .99), 0.05)
+        self.assertLess(sum(values) / len(values), 0.95 * 0.005)
+        self.assertTrue(trace)
+
     def test_psar_cli_modes_are_available(self):
         for mode in ("psar-calibrate", "psar-generate", "psar-verify-teacher", "psar-report"):
             args = build_parser().parse_args(["--mode", mode, "--output", "radioactive_sar_runs/psar_pilot_001"])

@@ -2425,8 +2425,8 @@ def run_psar_calibration(repo_root: str | Path, output: str | Path) -> dict[str,
         raise RuntimeError("GPU_UNAVAILABLE: P-SAR carrier calibration uses the frozen Qwen readout")
     from klrd_rs.e2.config import E2Config
     from klrd_rs.e2.sampler import E2ModelAdapter
-    from klrd_rs.math import choose_lambda
     from psar_core import build_projected_carrier, full_vocabulary_kl, projected_validation_metrics
+    from psar_core import choose_feasible_lambda
 
     directory = out / "psar_calibration"
     directory.mkdir(parents=True, exist_ok=True)
@@ -2467,14 +2467,14 @@ def run_psar_calibration(repo_root: str | Path, output: str | Path) -> dict[str,
         array = np.asarray(values, dtype=np.float64)
         calibration_trace.append({"lambda": float(value), "mean_KL_q_p0": float(array.mean()),
                                   "p99_KL_q_p0": float(np.quantile(array, .99))})
-        _log_progress("P-SAR lambda calibration", len(calibration_trace), 30,
+        _log_progress("P-SAR lambda calibration", len(calibration_trace), 25,
             f"lambda={value:.6g}, mean KL={array.mean():.6g}, p99 KL={np.quantile(array, .99):.6g}",
             started_at=calibration_started)
         return values
 
     try:
-        strength, search_trace = choose_lambda(evaluate, target=.005, p99_max=.05,
-                                               max_lambda=2.0, iterations=24)
+        strength, search_trace = choose_feasible_lambda(evaluate, target=.005, p99_max=.05,
+                                                        max_lambda=2.0, iterations=24)
     except ValueError as exc:
         failure = {"status": "CALIBRATION_FAILED", "identity": identity,
             "reason": str(exc), "lambda_trace": calibration_trace,

@@ -79,6 +79,39 @@ def apply_projected_adjustment(clean_logp: torch.Tensor, carrier: Any, key: Any,
     return torch.log_softmax(clean_logp + float(strength) * signal, dim=-1), signal
 
 
+def choose_feasible_lambda(evaluate: Any, target: float = .005, p99_max: float = .05,
+                           max_lambda: float = 2.0, iterations: int = 24) -> tuple[float, list[dict[str, float]]]:
+    """Choose the largest searched lambda that satisfies both P-SAR KL limits."""
+    if target <= 0 or p99_max <= 0 or max_lambda <= 0 or iterations < 1:
+        raise ValueError("PSAR_LAMBDA_SEARCH_CONFIG_INVALID")
+    trace: list[dict[str, float]] = []
+
+    def measure(value: float) -> tuple[dict[str, float], bool]:
+        values = np.asarray(evaluate(value), dtype=np.float64)
+        if values.size == 0 or not np.isfinite(values).all() or values.min() < -1e-6:
+            raise ValueError("Invalid pooled P-SAR KL")
+        values = np.maximum(values, 0.0)
+        result = {"lambda": float(value), "mean": float(values.mean()),
+                  "p99": float(np.quantile(values, .99))}
+        trace.append(result)
+        return result, result["mean"] <= target and result["p99"] <= p99_max
+
+    zero, zero_ok = measure(0.0)
+    if not zero_ok or zero["mean"] > 1e-7:
+        raise ValueError("Zero-strength P-SAR differs from clean readout")
+    low, high = 0.0, float(max_lambda)
+    for _ in range(iterations):
+        middle = (low + high) / 2.0
+        _, feasible = measure(middle)
+        if feasible:
+            low = middle
+        else:
+            high = middle
+    if low <= 0:
+        raise ValueError("No positive P-SAR lambda satisfies both KL constraints")
+    return low, trace
+
+
 @torch.inference_mode()
 def full_vocabulary_kl(readout: Any, residuals: Any, carrier: Any, keys: Any,
                        strength: float, key_chunk: int = 4) -> list[float]:
