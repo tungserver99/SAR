@@ -6,7 +6,8 @@ import torch
 
 from psar_core import (apply_projected_adjustment, build_projected_carrier,
                        eligible_word_token_ids, full_vocabulary_kl,
-                       projected_validation_metrics, choose_feasible_lambda)
+                       projected_validation_metrics, choose_feasible_lambda,
+                       select_top_probability_tokens)
 from main_radioactive_sar import build_parser
 
 
@@ -33,6 +34,10 @@ class TinyReadout:
 
 
 class ProjectedSarCoreTests(unittest.TestCase):
+    def test_token_probability_ranking_is_stable_and_caps_selected_vocabulary(self):
+        selected = select_top_probability_tokens([9, 3, 7, 2], [0.8, 0.8, 0.1, 0.4], 3)
+        self.assertEqual(selected, [3, 9, 2])
+
     def test_lambda_can_be_limited_by_p99_before_mean_reaches_95_percent_target(self):
         base = [0.0038] * 98 + [0.055, 0.055]
         strength, trace = choose_feasible_lambda(
@@ -70,8 +75,10 @@ class ProjectedSarCoreTests(unittest.TestCase):
         readout = TinyReadout()
         contexts = torch.tensor([[0.0], [2.0]])
         whitening = torch.eye(2)
+        progress = []
         carrier, metadata = build_projected_carrier(readout, contexts, whitening, tokenizer,
-                                                     build_contexts=2, max_tokens=2)
+                                                     build_contexts=2, max_tokens=2,
+                                                     progress_callback=lambda *item: progress.append(item))
         probabilities = torch.softmax(readout.logits, dim=-1)
         chosen = metadata["selected_token_ids"]
         self.assertEqual(len(chosen), 2)
@@ -83,6 +90,9 @@ class ProjectedSarCoreTests(unittest.TestCase):
             self.assertAlmostEqual(float(carrier[token_id, 1]), expected[1], places=5)
         excluded = set(range(8)) - set(chosen)
         self.assertTrue(all(not carrier[token_id].any() for token_id in excluded))
+        self.assertEqual({item[0] for item in progress},
+                         {"token eligibility", "token probability contexts", "carrier contexts"})
+        self.assertTrue(all(item[1] == item[2] for item in progress))
 
     def test_logit_adjustment_matches_log_softmax_of_clean_plus_projected_signal(self):
         clean = torch.log_softmax(torch.tensor([[1.0, -.5, 0.0]]), dim=-1)

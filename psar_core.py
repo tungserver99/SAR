@@ -8,7 +8,20 @@ import numpy as np
 import torch
 
 
-def eligible_word_token_ids(tokenizer: Any, vocab_size: int) -> list[int]:
+def select_top_probability_tokens(candidate_ids: Any, probabilities: Any, max_tokens: int) -> list[int]:
+    """Rank CPU probabilities once, with token ID as the deterministic tie break."""
+    ids = np.asarray(candidate_ids, dtype=np.int64)
+    scores = np.asarray(probabilities, dtype=np.float64)
+    if ids.ndim != 1 or scores.shape != ids.shape or not np.isfinite(scores).all():
+        raise ValueError("PSAR_TOKEN_RANKING_INPUT_INVALID")
+    if max_tokens < 1:
+        raise ValueError("PSAR_MAX_TOKENS_MUST_BE_POSITIVE")
+    order = np.lexsort((ids, -scores))
+    return ids[order[:max_tokens]].tolist()
+
+
+def eligible_word_token_ids(tokenizer: Any, vocab_size: int,
+                            progress_callback: Any = None) -> list[int]:
     """Return IDs whose standalone decoded text is a leading-space word."""
     excluded = set(getattr(tokenizer, "all_special_ids", ()))
     eos = getattr(tokenizer, "eos_token_id", None)
@@ -16,21 +29,23 @@ def eligible_word_token_ids(tokenizer: Any, vocab_size: int) -> list[int]:
         excluded.add(int(eos))
     result = []
     for token_id in range(vocab_size):
-        if token_id in excluded:
-            continue
-        try:
-            piece = tokenizer.decode([token_id], skip_special_tokens=False,
-                                     clean_up_tokenization_spaces=False)
-        except (TypeError, ValueError, IndexError):
-            continue
-        if isinstance(piece, str) and len(piece) > 1 and piece[0] == " " and piece[1:].isalpha():
-            result.append(token_id)
+        if token_id not in excluded:
+            try:
+                piece = tokenizer.decode([token_id], skip_special_tokens=False,
+                                         clean_up_tokenization_spaces=False)
+            except (TypeError, ValueError, IndexError):
+                piece = None
+            if isinstance(piece, str) and len(piece) > 1 and piece[0] == " " and piece[1:].isalpha():
+                result.append(token_id)
+        if progress_callback is not None and ((token_id + 1) % 10000 == 0 or token_id + 1 == vocab_size):
+            progress_callback("token eligibility", token_id + 1, vocab_size)
     return result
 
 
 @torch.inference_mode()
 def build_projected_carrier(readout: Any, residuals: Any, whitening: Any, tokenizer: Any,
-                            build_contexts: int = 96, max_tokens: int = 2048) -> tuple[np.ndarray, dict[str, Any]]:
+                            build_contexts: int = 96, max_tokens: int = 2048,
+                            progress_callback: Any = None) -> tuple[np.ndarray, dict[str, Any]]:
     """Build H[v] from context probability-weighted, whitened verifier scores."""
     rows = torch.as_tensor(residuals, device=readout.weight.device, dtype=readout.weight.dtype)
     if rows.ndim != 2 or len(rows) < build_contexts or build_contexts < 1:
@@ -39,7 +54,7 @@ def build_projected_carrier(readout: Any, residuals: Any, whitening: Any, tokeni
     vocab_size = int(readout.weight.shape[0])
     if whitening.ndim != 2 or whitening.shape[0] != whitening.shape[1]:
         raise ValueError("PSAR_WHITENING_SHAPE_INVALID")
-    candidates = eligible_word_token_ids(tokenizer, vocab_size)
+    candidates = eligible_word_token_ids(tokenizer, vocab_size, progress_callback)
     if not candidates:
         raise ValueError("PSAR_NO_ELIGIBLE_WORD_TOKENS")
     candidate_ids = torch.tensor(candidates, device=rows.device, dtype=torch.long)
@@ -47,9 +62,10 @@ def build_projected_carrier(readout: Any, residuals: Any, whitening: Any, tokeni
     for index in range(build_contexts):
         clean_logp = readout.log_probs(rows[index:index + 1]).reshape(-1)
         probability_sum += clean_logp.exp()[candidate_ids].double()
+        if progress_callback is not None and ((index + 1) % 8 == 0 or index + 1 == build_contexts):
+            progress_callback("token probability contexts", index + 1, build_contexts)
     mean_probability = probability_sum / build_contexts
-    rank_order = sorted(range(len(candidates)), key=lambda i: (-float(mean_probability[i]), candidates[i]))
-    selected = [candidates[index] for index in rank_order[:max_tokens]]
+    selected = select_top_probability_tokens(candidates, mean_probability.cpu().numpy(), max_tokens)
     selected_ids = torch.tensor(selected, device=rows.device, dtype=torch.long)
     denominator = torch.zeros(len(selected), device=rows.device, dtype=torch.float64)
     numerator = torch.zeros((len(selected), whitening.shape[0]), device=rows.device, dtype=torch.float64)
@@ -61,6 +77,8 @@ def build_projected_carrier(readout: Any, residuals: Any, whitening: Any, tokeni
         psi = phi @ whitening.T
         numerator += probabilities[:, None] * psi
         denominator += probabilities
+        if progress_callback is not None and ((index + 1) % 8 == 0 or index + 1 == build_contexts):
+            progress_callback("carrier contexts", index + 1, build_contexts)
     h = np.zeros((vocab_size, whitening.shape[0]), dtype=np.float32)
     h[np.asarray(selected, dtype=np.int64)] = (numerator / (1.0 + denominator[:, None])).float().cpu().numpy()
     return h, {"vocab_size": vocab_size, "eligible_token_count": len(candidates),

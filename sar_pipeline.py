@@ -2455,8 +2455,18 @@ def run_psar_calibration(repo_root: str | Path, output: str | Path) -> dict[str,
     _verify_teacher_readout(root, adapter, readout)
     if adapter.tokenizer.chat_template != frozen["chat_template"]:
         raise ValueError("PSAR_TEACHER_CHAT_TEMPLATE_MISMATCH")
+    carrier_stage_started: dict[str, float] = {}
+
+    def log_carrier_progress(stage: str, current: int, total: int) -> None:
+        started_at = carrier_stage_started.setdefault(stage, time.monotonic())
+        _log_progress(f"P-SAR {stage}", current, total,
+                      "scanning vocabulary" if stage == "token eligibility" else None,
+                      started_at=started_at)
+
+    _log_progress("P-SAR carrier", detail="scanning teacher vocabulary and projecting 96 E1 contexts")
     carrier, carrier_info = build_projected_carrier(readout, residuals[:96], frozen["L"],
-        adapter.tokenizer, build_contexts=96, max_tokens=2048)
+        adapter.tokenizer, build_contexts=96, max_tokens=2048,
+        progress_callback=log_carrier_progress)
     _log_progress("P-SAR carrier", detail=(f"built H [{carrier.shape[0]}, {carrier.shape[1]}] from "
         f"{carrier_info['selected_token_count']} eligible whole-word tokens"))
     calibration_trace = []
