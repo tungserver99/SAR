@@ -2395,3 +2395,421 @@ def run_calibration(repo_root: str | Path, output: str | Path) -> dict[str, Any]
     gc.collect()
     if torch.cuda.is_available(): torch.cuda.empty_cache()
     return result
+
+
+def _load_projected_carrier(output: str | Path) -> tuple[dict[str, Any], Any]:
+    import numpy as np
+    directory = Path(output) / "psar_calibration"
+    result_path, carrier_path = directory / "calibration.json", directory / "carrier.npz"
+    if not result_path.is_file() or not carrier_path.is_file():
+        raise ValueError("PSAR_CALIBRATION_REQUIRED: run --mode psar-calibrate first")
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    if result.get("status") != "FROZEN":
+        raise ValueError("PSAR_CALIBRATION_NOT_FROZEN")
+    with np.load(carrier_path, allow_pickle=False) as saved:
+        carrier = saved["H"].copy()
+    if carrier.ndim != 2 or not np.isfinite(carrier).all():
+        raise ValueError("PSAR_CARRIER_INVALID")
+    return result, carrier
+
+
+def run_psar_calibration(repo_root: str | Path, output: str | Path) -> dict[str, Any]:
+    """Build the closed-form P-SAR carrier and calibrate one common lambda."""
+    import numpy as np
+    import torch
+    root, out = Path(repo_root).resolve(), Path(output).resolve()
+    frozen, residuals, calibration_keys, source_identity = _calibration_artifacts(root)
+    if len(residuals) != 128 or len(calibration_keys) != 32:
+        raise ValueError(f"PSAR_E1_INPUT_SHAPE_MISMATCH: contexts={len(residuals)}, keys={len(calibration_keys)}")
+    if not torch.cuda.is_available():
+        raise RuntimeError("GPU_UNAVAILABLE: P-SAR carrier calibration uses the frozen Qwen readout")
+    from klrd_rs.e2.config import E2Config
+    from klrd_rs.e2.sampler import E2ModelAdapter
+    from klrd_rs.math import choose_lambda
+    from psar_core import build_projected_carrier, full_vocabulary_kl, projected_validation_metrics
+
+    directory = out / "psar_calibration"
+    directory.mkdir(parents=True, exist_ok=True)
+    identity = {"method": "projected_sar_v1", "teacher_model": E2Config().model,
+        "teacher_revision": E2Config().revision, "frozen_receipt": frozen["receipt_sha256"],
+        "build_contexts": 96, "validation_contexts": 32, "calibration_keys": 32,
+        "carrier_max_tokens": 2048, "mean_KL_target": .005, "p99_KL_max": .05}
+    reusable = _stage_identity(directory, identity)
+    result_path, carrier_path = directory / "calibration.json", directory / "carrier.npz"
+    if reusable and result_path.is_file() and carrier_path.is_file():
+        try:
+            cached = json.loads(result_path.read_text(encoding="utf-8"))
+            with np.load(carrier_path, allow_pickle=False) as saved:
+                cached_h = saved["H"]
+            if (cached.get("status") == "FROZEN" and cached.get("identity") == identity
+                    and cached_h.shape == (cached["carrier"]["vocab_size"], 32)
+                    and np.isfinite(cached_h).all()):
+                _log_progress("P-SAR calibration", detail="reused existing projected carrier and lambda")
+                return cached
+        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+            pass
+
+    _log_progress("P-SAR calibration", detail="loading frozen Qwen readout; contexts 1-96 build H, 97-128 validate")
+    adapter = E2ModelAdapter(E2Config())
+    readout = adapter.readout(frozen["P"], frozen["Q"])
+    _verify_teacher_readout(root, adapter, readout)
+    if adapter.tokenizer.chat_template != frozen["chat_template"]:
+        raise ValueError("PSAR_TEACHER_CHAT_TEMPLATE_MISMATCH")
+    carrier, carrier_info = build_projected_carrier(readout, residuals[:96], frozen["L"],
+        adapter.tokenizer, build_contexts=96, max_tokens=2048)
+    _log_progress("P-SAR carrier", detail=(f"built H [{carrier.shape[0]}, {carrier.shape[1]}] from "
+        f"{carrier_info['selected_token_count']} eligible whole-word tokens"))
+    calibration_trace = []
+    calibration_started = time.monotonic()
+
+    def evaluate(value: float) -> list[float]:
+        values = full_vocabulary_kl(readout, residuals[:96], carrier, calibration_keys, value)
+        array = np.asarray(values, dtype=np.float64)
+        calibration_trace.append({"lambda": float(value), "mean_KL_q_p0": float(array.mean()),
+                                  "p99_KL_q_p0": float(np.quantile(array, .99))})
+        _log_progress("P-SAR lambda calibration", len(calibration_trace), 30,
+            f"lambda={value:.6g}, mean KL={array.mean():.6g}, p99 KL={np.quantile(array, .99):.6g}",
+            started_at=calibration_started)
+        return values
+
+    try:
+        strength, search_trace = choose_lambda(evaluate, target=.005, p99_max=.05,
+                                               max_lambda=2.0, iterations=24)
+    except ValueError as exc:
+        failure = {"status": "CALIBRATION_FAILED", "identity": identity,
+            "reason": str(exc), "lambda_trace": calibration_trace,
+            "carrier": {key: value for key, value in carrier_info.items() if key != "selected_token_ids"}}
+        _write_npz(carrier_path, H=carrier, selected_token_ids=np.asarray(carrier_info["selected_token_ids"], dtype=np.int64))
+        atomic_json(result_path, failure)
+        _commit_stage_identity(directory, identity)
+        run_psar_report(out)
+        del adapter, readout
+        gc.collect(); torch.cuda.empty_cache()
+        raise RuntimeError(f"PSAR_CALIBRATION_FAILED: {exc}; details saved to {result_path}") from exc
+
+    # Re-evaluate once for per-pair KL metrics at the frozen common strength.
+    pooled_kl = np.asarray(full_vocabulary_kl(readout, residuals[:96], carrier, calibration_keys, strength),
+                           dtype=np.float64)
+    validation_metrics = projected_validation_metrics(readout, residuals[96:], carrier, frozen["L"],
+        frozen["bank"][0], strength)
+    alignment = ("NONPOSITIVE_ALIGNMENT" if validation_metrics["weighted_correlation"] <= 0
+                 or validation_metrics["signal_retention"] <= 0 else "POSITIVE_ALIGNMENT")
+    result = {"schema": "projected_sar.calibration.v1", "status": "FROZEN", "identity": identity,
+        "carrier": {key: value for key, value in carrier_info.items() if key != "selected_token_ids"},
+        "carrier_artifact": "psar_calibration/carrier.npz", "lambda_psar": float(strength),
+        "calibration_KL_q_p0": {"count": int(len(pooled_kl)), "mean": float(pooled_kl.mean()),
+            "p99": float(np.quantile(pooled_kl, .99)), "mean_target": .005, "p99_max": .05},
+        "lambda_search_trace": search_trace,
+        "heldout_projection": {**validation_metrics, "alignment_status": alignment,
+            "interpretation": "Reported diagnostics only; no coefficient, token set, or lambda was tuned on held-out contexts."}}
+    _write_npz(carrier_path, H=carrier, selected_token_ids=np.asarray(carrier_info["selected_token_ids"], dtype=np.int64))
+    atomic_json(result_path, result)
+    _commit_stage_identity(directory, identity)
+    _log_progress("P-SAR calibration", detail=(f"lambda={strength:.7g}; KL mean={pooled_kl.mean():.6g}, "
+        f"p99={np.quantile(pooled_kl, .99):.6g}; holdout alignment={alignment}"))
+    del adapter, readout
+    gc.collect(); torch.cuda.empty_cache()
+    return result
+
+
+def run_psar_generation(repo_root: str | Path, output: str | Path,
+                       train_prompts_path: str | Path | None = None,
+                       eval_prompts_path: str | Path | None = None) -> dict[str, Any]:
+    """Generate the new 2,200-response teacher cohort with the P-SAR logit carrier."""
+    import torch
+    root, out = Path(repo_root).resolve(), Path(output).resolve()
+    frozen = load_frozen_source(root)
+    calibration, carrier = _load_projected_carrier(out)
+    from klrd_rs.e2.config import E2Config
+    from klrd_rs.e2.cohort import generation_seed
+    from klrd_rs.e2.sampler import CachedSession, E2ModelAdapter
+    from klrd_rs.data import prompt_ids
+
+    cohorts = prepare_cohorts(root, out, train_prompts_path, eval_prompts_path)
+    rows = cohorts["train"] + cohorts["validation"]
+    if len(cohorts["train"]) != 2000 or len(cohorts["validation"]) != 200:
+        raise ValueError("PSAR_COHORT_SIZE_MISMATCH: expected 2,000 train and 200 validation prompts")
+    config = E2Config()
+    manifest = json.loads((out / "cohorts" / "manifest.json").read_text(encoding="utf-8"))
+    identity = {"method": "projected_sar_v1", "arm": "sar", "source_commit": inspect_source(root)["source_commit"],
+        "frozen_receipt": frozen["receipt_sha256"], "lambda_psar": calibration["lambda_psar"],
+        "train_validation_sha256": stable_digest({"train": manifest["train_rows_sha256"],
+            "validation": manifest["validation_rows_sha256"]}),
+        "sampling": {"temperature": config.tau, "top_p": 1.0, "top_k": 0,
+            "max_new_tokens": 512, "batch_size": config.batch_size,
+            "generation_seed": config.generation_seed, "seed_protocol": "sar-v1-common"}}
+    if identity["source_commit"] is None:
+        raise ValueError("KLRD_RS_SOURCE_COMMIT_UNRESOLVED")
+    generation_dir = out / "generation" / "sar"
+    generation_dir.mkdir(parents=True, exist_ok=True)
+    _stage_identity(generation_dir, identity)
+    marker_digests = _stage_marker_digests(generation_dir, identity)
+    identity_digest = stable_digest(identity)
+    records = {}
+    total_batches = (len(rows) + config.batch_size - 1) // config.batch_size
+    reused_batches = 0
+    started = time.monotonic()
+    for start in range(0, len(rows), config.batch_size):
+        number = start // config.batch_size
+        batch_rows = rows[start:start + config.batch_size]
+        ids = [str(row["prompt_id"]) for row in batch_rows]
+        batch_path = generation_dir / f"batch_{number:05d}.jsonl"
+        marker_path = batch_path.with_suffix(".complete.json")
+        _log_progress("P-SAR teacher generation", number, total_batches, "batch started",
+                      started_at=started, completed_before=reused_batches)
+        cached = _reusable_jsonl_batch(batch_path, marker_path, ids, marker_digests,
+            identity_digest, arm="sar", expected_prompts=[row["prompt"] for row in batch_rows])
+        if cached is not None:
+            records.update({str(row["prompt_id"]): row for row in cached})
+            reused_batches += 1
+            _log_progress("P-SAR teacher generation", number + 1, total_batches, "verified batch reused",
+                          started_at=started, completed_before=reused_batches)
+            continue
+        if "adapter" not in locals():
+            if not torch.cuda.is_available():
+                raise RuntimeError("GPU_UNAVAILABLE: P-SAR teacher generation requires the frozen Qwen GPU")
+            adapter = E2ModelAdapter(config)
+            readout = adapter.readout(frozen["P"], frozen["Q"])
+            _verify_teacher_readout(root, adapter, readout)
+            if adapter.tokenizer.chat_template != frozen["chat_template"]:
+                raise ValueError("PSAR_TEACHER_CHAT_TEMPLATE_MISMATCH")
+            h = torch.as_tensor(carrier, device=readout.weight.device, dtype=readout.weight.dtype)
+            key = torch.as_tensor(frozen["bank"][0], device=readout.weight.device, dtype=readout.weight.dtype)
+            if h.shape != (readout.weight.shape[0], frozen["L"].shape[0]):
+                raise ValueError("PSAR_CARRIER_DOES_NOT_MATCH_TEACHER_VOCABULARY")
+            signal = h @ key
+            eos_ids = getattr(adapter.model.generation_config, "eos_token_id", None)
+            eos = set(eos_ids if isinstance(eos_ids, (list, tuple)) else [] if eos_ids is None else [eos_ids])
+            if adapter.tokenizer.eos_token_id is not None:
+                eos.add(int(adapter.tokenizer.eos_token_id))
+            if not eos:
+                raise ValueError("PSAR_NO_TEACHER_EOS_ID")
+        requests = [{"prompt_id": str(row["prompt_id"]),
+            "prompt_ids": prompt_ids(adapter.tokenizer, row["prompt"]),
+            "seed": generation_seed(config.generation_seed, 0, str(row["prompt_id"]), "sar-v1-common")}
+            for row in batch_rows]
+        session = CachedSession(adapter.model, adapter.tokenizer, [request["prompt_ids"] for request in requests])
+        device = readout.weight.device
+        generators = [torch.Generator(device=device).manual_seed(request["seed"]) for request in requests]
+        active = torch.ones(len(requests), device=device, dtype=torch.bool)
+        generated = [[] for _ in requests]
+        pad = adapter.tokenizer.pad_token_id
+        if pad is None:
+            pad = adapter.tokenizer.eos_token_id
+        for step in range(config.max_new_tokens):
+            clean_logp = readout.log_probs(session.residual).float()
+            marked_logp = torch.log_softmax(clean_logp + float(calibration["lambda_psar"]) * signal[None, :], dim=-1)
+            probabilities = marked_logp.exp()
+            if not torch.isfinite(marked_logp).all() or float((probabilities.sum(-1) - 1).abs().max()) > 2e-6:
+                raise RuntimeError("PSAR_INVALID_OR_UNNORMALIZED_MARKED_PROBABILITIES")
+            chosen = torch.full((len(requests),), int(pad), device=device, dtype=torch.long)
+            for index in range(len(requests)):
+                if not bool(active[index]):
+                    continue
+                token_id = int(torch.multinomial(probabilities[index], 1, generator=generators[index]).item())
+                generated[index].append(token_id)
+                chosen[index] = token_id
+                if token_id in eos:
+                    active[index] = False
+            if not bool(active.any()) or step + 1 == config.max_new_tokens:
+                break
+            session.advance(chosen, active)
+        special = set(adapter.tokenizer.all_special_ids)
+        batch_result = []
+        for row, request, token_ids in zip(batch_rows, requests, generated):
+            text = adapter.tokenizer.decode(token_ids, skip_special_tokens=True,
+                                            clean_up_tokenization_spaces=False)
+            visible = [token for token in token_ids if token not in special]
+            recovered = list(adapter.tokenizer.encode(text, add_special_tokens=False))
+            batch_result.append({"prompt_id": request["prompt_id"], "arm": "sar", "prompt": row["prompt"],
+                "response": text, "raw_token_ids": token_ids, "seed": request["seed"],
+                "visible_token_count": len(visible), "eos_terminated": bool(token_ids and token_ids[-1] in eos),
+                "truncated": len(token_ids) == config.max_new_tokens and token_ids[-1] not in eos,
+                "roundtrip_equal": visible == recovered, "model_identity": {"teacher": config.model, "revision": config.revision},
+                "sampling": identity["sampling"], "carrier": "projected_vocabulary_logit_adjustment"})
+        atomic_jsonl(batch_path, batch_result)
+        atomic_json(marker_path, {"sha256": sha256_file(batch_path), "prompt_ids": ids,
+                                  "identity": identity_digest})
+        records.update({str(row["prompt_id"]): row for row in batch_result})
+        _log_progress("P-SAR teacher generation", number + 1, total_batches,
+            f"batch complete; {min(start + len(batch_rows), len(rows))}/{len(rows)} responses",
+            started_at=started, completed_before=reused_batches)
+    if "adapter" in locals():
+        del adapter, readout, session, h, key, signal
+        gc.collect(); torch.cuda.empty_cache()
+    ordered = [records[str(row["prompt_id"])] for row in rows]
+    response_path = generation_dir / "responses.jsonl"
+    atomic_jsonl(response_path, ordered)
+    receipt = {"status": "GENERATION_COMPLETE", "arm": "sar", "method": "projected_sar_v1",
+        "responses": len(ordered), "identity": identity, "responses_sha256": sha256_file(response_path)}
+    atomic_json(generation_dir / "complete.json", receipt)
+    _commit_stage_identity(generation_dir, identity)
+    return receipt
+
+
+def run_psar_teacher_verification(repo_root: str | Path, output: str | Path) -> dict[str, Any]:
+    """Text-only replay of 1,000 P-SAR teacher train responses plus the fixed-key gate."""
+    import numpy as np
+    import torch
+    root, out = Path(repo_root).resolve(), Path(output).resolve()
+    generation_dir = out / "generation" / "sar"
+    receipt_path = generation_dir / "complete.json"
+    if not receipt_path.is_file():
+        raise ValueError("PSAR_TEACHER_GENERATION_REQUIRED")
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if (receipt.get("status") != "GENERATION_COMPLETE" or receipt.get("method") != "projected_sar_v1"
+            or receipt.get("responses") != 2200):
+        raise ValueError("PSAR_TEACHER_GENERATION_INCOMPLETE")
+    rows = _load_teacher_verification_rows(out, limit=1000)
+    if not torch.cuda.is_available():
+        raise RuntimeError("GPU_UNAVAILABLE: P-SAR teacher text verification requires the frozen Qwen GPU")
+    _ensure_klrd_import(root)
+    from klrd_rs.e2.config import E2Config
+    from klrd_rs.e2.sampler import E2ModelAdapter
+    from klrd_rs.e2.verifier import SphericalBlackBoxVerifier
+    from klrd_rs.e2.analysis import wrong_indices
+    from klrd_rs.e2.utility import text_quality
+
+    frozen = load_frozen_source(root)
+    adapter = E2ModelAdapter(E2Config())
+    readout = adapter.readout(frozen["P"], frozen["Q"])
+    _verify_teacher_readout(root, adapter, readout)
+    verifier = SphericalBlackBoxVerifier(adapter.model, adapter.tokenizer, readout, frozen["L"], chunk_size=64)
+    vectors, token_counts = [], []
+    started = time.monotonic()
+    batches = (len(rows) + 7) // 8
+    for number, start in enumerate(range(0, len(rows), 8)):
+        values, counts = verifier.score_text_batch(rows[start:start + 8])
+        vectors.extend(values); token_counts.extend(counts)
+        _log_progress("P-SAR teacher text verification", number + 1, batches,
+            f"scored {min(start + 8, len(rows))}/{len(rows)} responses", started_at=started)
+    vectors = np.asarray(vectors, dtype=np.float64)
+    token_counts = np.asarray(token_counts, dtype=np.int64)
+    table = aggregate_sar_scores(rows, vectors, frozen["bank"], key_indices=[0] + list(wrong_indices(0)),
+                                 token_counts=token_counts, repo_root=root)
+    generation_rows = {str(row["prompt_id"]): row for row in read_jsonl(generation_dir / "responses.jsonl")}
+    quality_rows = []
+    for row in rows:
+        generated = generation_rows[str(row["prompt_id"])]
+        quality_rows.append(text_quality({"response": row["response"],
+            "native_visible_tokens": generated["visible_token_count"],
+            "eos_terminated": generated["eos_terminated"], "max_length_truncated": generated["truncated"],
+            "roundtrip_equal": generated["roundtrip_equal"]}))
+    correct = next(item for item in table["groups"] if item["Q"] == 1000 and item["key_role"] == "correct")
+    quality = {"responses": len(quality_rows),
+        "truncated_count": sum(bool(item["truncated"]) for item in quality_rows),
+        "eos_count": sum(bool(item["EOS"]) for item in quality_rows),
+        "repetition_loop_count": sum(bool(item["loop"]) for item in quality_rows),
+        "roundtrip_mismatch_count": sum(not bool(item["roundtrip"]) for item in quality_rows),
+        "mean_repeated4_fraction": float(np.mean([item["repeated4"] for item in quality_rows]))}
+    result = {"status": "TEACHER_VERIFICATION_COMPLETE", "method": "projected_sar_v1",
+        "responses": len(rows), "selection": "first 1,000 train cohort prompts in saved order",
+        "protocol": "SphericalBlackBoxVerifier.score_text_batch((prompt,response)); clean Qwen text replay",
+        "correct_key": "frozen bank[0]", "wrong_key_indices": list(wrong_indices(0)),
+        "eligible_tokens": int(token_counts.sum()), "scores": table, "quality": quality,
+        "q1000_gate": {"alpha": .01, "p_value": correct["p_value"], "passed": correct["p_value"] <= .01}}
+    score_dir = out / "scores" / "teacher_sar"
+    atomic_json(score_dir / "summary.json", result)
+    atomic_json(score_dir / "group_scores.json", table["groups"])
+    _log_progress("P-SAR teacher gate", detail=("PASS" if result["q1000_gate"]["passed"] else
+        f"FAIL: Q=1000 p={correct['p_value']:.7g} > .01"))
+    del verifier, adapter, readout
+    gc.collect(); torch.cuda.empty_cache()
+    if not result["q1000_gate"]["passed"]:
+        run_psar_report(out)
+        raise RuntimeError(f"PSAR_TEACHER_GATE_FAILED: Q=1000 p={correct['p_value']:.7g} > .01; stopping before SFT")
+    return result
+
+
+def run_psar_report(output: str | Path) -> dict[str, Any]:
+    """Write the compact P-SAR pilot report; it also supports teacher-gate no-go."""
+    out = Path(output).resolve()
+
+    def read(path: Path) -> dict[str, Any] | None:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else None
+        except (OSError, ValueError, TypeError):
+            return None
+
+    calibration = read(out / "psar_calibration" / "calibration.json")
+    teacher = read(out / "scores" / "teacher_sar" / "summary.json")
+    student = read(out / "scores" / "sar" / "summary.json")
+    sft = read(out / "sft" / "sar" / "metrics.json")
+    teacher_scores = (_summarize_fingerprint(teacher.get("scores", {}), (20, 50, 100, 1000))
+                      if teacher and teacher.get("scores") else None)
+    student_scores = (_summarize_fingerprint(student.get("scores", {}), (20, 50, 100, 1000))
+                      if student and student.get("scores") else None)
+    gate_passed = bool(teacher and teacher.get("q1000_gate", {}).get("passed"))
+    if teacher and not gate_passed:
+        status = "TEACHER_GATE_FAILED"
+    elif student_scores:
+        status = "COMPLETE"
+    elif gate_passed:
+        status = "TEACHER_VERIFIED_SFT_PENDING"
+    elif calibration and calibration.get("status") == "CALIBRATION_FAILED":
+        status = "CALIBRATION_FAILED"
+    else:
+        status = "INCOMPLETE"
+    result = {"schema": "projected_sar.report.v1", "status": status,
+        "method": "Projected SAR: closed-form context-probability-weighted vocabulary carrier; logit-only sampling",
+        "calibration": calibration, "teacher": teacher_scores,
+        "teacher_quality": teacher.get("quality") if teacher else None,
+        "teacher_gate": teacher.get("q1000_gate") if teacher else None,
+        "student_heldout": student_scores,
+        "student_responses": student.get("student_responses") if student else None,
+        "sft": ({"mean_train_CE": sft.get("mean_train_CE"),
+                 "mean_validation_CE": sft.get("mean_validation_CE"),
+                 "train_examples": sft.get("train_examples"),
+                 "validation_examples": sft.get("validation_examples")} if sft else None),
+        "sar_v1_reference": {"teacher_Q1000_p_value": 2.89e-33,
+            "student_Q1000_p_value": .1828, "student_train_Q200_p_value": .2375}}
+    report_dir = out / "report"
+    atomic_json(report_dir / "summary.json", result)
+    lines = ["# Projected SAR pilot report", "", f"Status: **{status}**", "",
+        "## Projection and calibration", ""]
+    if calibration:
+        metrics = calibration.get("heldout_projection", {})
+        kl = calibration.get("calibration_KL_q_p0", {})
+        lines += [f"lambda: `{calibration.get('lambda_psar')}`; calibration KL mean/p99: "
+            f"`{kl.get('mean')}` / `{kl.get('p99')}`; held-out 32-context KL mean/p99: "
+            f"`{metrics.get('expected_kl_mean')}` / `{metrics.get('expected_kl_p99')}`.",
+            f"Held-out weighted correlation: `{metrics.get('weighted_correlation')}`; "
+            f"signal retention: `{metrics.get('signal_retention')}`; energy retention: `{metrics.get('energy_retention')}`; "
+            f"expected KLRD key-score shift: `{metrics.get('expected_key_score_shift_mean')}`.",
+            f"Projected alignment status: **{metrics.get('alignment_status', 'not measured')}**.", ""]
+    else:
+        lines += ["Calibration/carrier result is not available.", ""]
+    lines += ["## Teacher and student fingerprint", "",
+        "| Dataset | Q | Correct-key p (median group) | -log10(p) | Cosine | Eligible tokens | Detection @.01 | @.0001 | Wrong-key @.01 | @.0001 |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    for name, section in (("P-SAR teacher, train", teacher_scores), ("P-SAR student, held-out", student_scores)):
+        if not section:
+            continue
+        for item in section["budgets"]:
+            correct, wrong = item["correct_key"], item["wrong_keys"]
+            row = item.get("correct_group")
+            p = row["p_value"] if row else correct.get("p_value_median")
+            neglog = row["minus_log10_p"] if row else correct.get("minus_log10_p_median")
+            cosine = row["cosine"] if row else correct.get("cosine_median")
+            tokens = row["eligible_tokens"] if row else correct.get("eligible_tokens_median")
+            lines.append(f"| {name} | {item['Q']} | {p:.8g} | {neglog:.5f} | {cosine:.8g} | {tokens:.0f} | "
+                f"{correct['detection_fraction_alpha_0_01']:.3f} | {correct['detection_fraction_alpha_0_0001']:.3f} | "
+                f"{wrong['detection_fraction_alpha_0_01']:.3f} | {wrong['detection_fraction_alpha_0_0001']:.3f} |")
+    if teacher and teacher.get("quality"):
+        quality = teacher["quality"]
+        lines += ["", "Teacher text quality over the verified 1,000 responses: "
+            f"truncated={quality['truncated_count']}, EOS={quality['eos_count']}, "
+            f"repetition loops={quality['repetition_loop_count']}, "
+            f"roundtrip mismatches={quality['roundtrip_mismatch_count']}."]
+    lines += ["", "## SAR-V1 reference", "",
+        "| Result | Q=1000 p-value |", "|---|---:|",
+        f"| SAR-V1 teacher | {2.89e-33:.3g} |", f"| SAR-V1 student | {.1828:.4g} |",
+        f"| SAR-V1 student training prompts, Q=200 | {.2375:.4g} |", "",
+        "## Interpretation", "",
+        "P-SAR uses one common KL-calibrated lambda and the frozen E1 key/geometry. The teacher Q=1000 gate must pass alpha=0.01 before the launcher proceeds to SFT.",
+        "A teacher detection result does not imply the student learned the carrier; student held-out verification is reported separately.", ""]
+    path = report_dir / "summary.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    return result

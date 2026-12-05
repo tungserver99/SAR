@@ -40,3 +40,13 @@ This scores the first 1,000 saved training prompts in cohort order by joining `c
 The implementation guide and CPU tests are included here. Tests exercise only small fixtures and do not load models or run GPU inference/training.
 
 To diagnose teacher-to-student fingerprint transfer after the existing pilot has completed, run `python main_radioactive_sar.py --mode diagnose --output radioactive_sar_runs/pilot_001`. This reuses the saved SAR and held-out scores, generates 200 fresh student responses on the first saved training prompts, and compares base-versus-LoRA response-only CE on the saved validation responses. It does not repeat SFT, teacher generation, or calibration. Reports are written to `radioactive_sar_runs/pilot_001/diagnosis.md` and `diagnosis.json`.
+
+## Run a fresh Projected SAR pilot
+
+P-SAR is an independent pilot under `radioactive_sar_runs/psar_pilot_001/`; it does not read or overwrite the SAR-V1 pilot. Upload the ignored `portable_bundle/` directory to the SAR folder on the server, then run:
+
+```bash
+bash run_projected_sar.sh
+```
+
+The launcher builds the vocabulary carrier from the first 96 frozen E1 contexts, calibrates one lambda on those contexts and the 32 frozen calibration keys, checks it on the remaining 32 contexts, and generates 2,200 teacher responses. It text-verifies the first 1,000 train responses before allowing the existing text-only LoRA SFT and held-out evaluation stages to run. If the Q=1,000 teacher result does not pass alpha=0.01, the launcher stops before SFT and saves a partial report. Generation batches and SFT checkpoints use the existing resume behavior. Results are written to `radioactive_sar_runs/psar_pilot_001/report/summary.md` and `summary.json`.

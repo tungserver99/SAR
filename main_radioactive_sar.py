@@ -20,6 +20,10 @@ from sar_pipeline import (
     run_sft,
     run_diagnose,
     run_teacher_verification,
+    run_psar_calibration,
+    run_psar_generation,
+    run_psar_teacher_verification,
+    run_psar_report,
 )
 
 
@@ -43,7 +47,8 @@ def resolve_repo_root(value: str | None) -> Path:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="KLRD-RS SAR V1 radioactive fingerprinting")
     parser.add_argument("--mode", required=True,
-        choices=("inspect", "calibrate", "generate", "sft", "evaluate", "report", "verify-teacher", "diagnose"))
+        choices=("inspect", "calibrate", "generate", "sft", "evaluate", "report", "verify-teacher", "diagnose",
+                 "psar-calibrate", "psar-generate", "psar-verify-teacher", "psar-report"))
     parser.add_argument("--repo-root", "--artifact-root", dest="repo_root",
         help="SAR-local portable artifact bundle; defaults to ./portable_bundle (no KLRD_RS checkout needed)")
     parser.add_argument("--output", help="isolated run directory; default: <SAR folder>/radioactive_sar_runs/pilot_001")
@@ -83,6 +88,14 @@ def run_cli(argv: list[str] | None = None) -> int:
             result = run_teacher_verification(root, output)
         elif args.mode == "diagnose":
             result = run_diagnose(root, output)
+        elif args.mode == "psar-calibrate":
+            result = run_psar_calibration(root, output)
+        elif args.mode == "psar-generate":
+            result = run_psar_generation(root, output, args.train_prompts, args.eval_prompts)
+        elif args.mode == "psar-verify-teacher":
+            result = run_psar_teacher_verification(root, output)
+        elif args.mode == "psar-report":
+            result = run_psar_report(output)
         else:
             result = run_report(output, repo_root=root)
         _log_progress(stage_name, detail=f"completed in {time.perf_counter() - started:.1f}s")
