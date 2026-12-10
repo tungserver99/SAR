@@ -7,7 +7,7 @@ import torch
 from spsr.carrier import fit_stable_subspace, transform_features
 from spsr.feature_extractor import mean_pool, partition_blocks
 from spsr.generator import calibrate_beta, candidate_probabilities, select_candidate
-from spsr.inference import generate_student_response, response_features
+from spsr.inference import _sample_candidates, generate_student_response, response_features
 from spsr.statistics import aggregate_query_groups, exact_rademacher_tail
 
 
@@ -110,6 +110,31 @@ class SPSRCoreTests(unittest.TestCase):
         self.assertEqual(row["generated_token_count"], 2)
         self.assertTrue(row["eos_terminated"])
         self.assertTrue(row["roundtrip_equal"])
+
+    def test_candidate_sampling_returns_count_sequences_for_one_prompt(self):
+        class Tokenizer:
+            pad_token_id = 0
+            eos_token_id = 2
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.anchor = torch.nn.Parameter(torch.zeros(()))
+                self.received_batch_size = None
+
+            def generate(self, input_ids, attention_mask, num_return_sequences, **kwargs):
+                self.received_batch_size = input_ids.shape[0]
+                rows = input_ids.repeat_interleave(num_return_sequences, dim=0)
+                token = torch.full((len(rows), 1), 5, dtype=torch.long, device=rows.device)
+                sequences = torch.cat([rows, token], dim=1)
+                scores = (torch.zeros((len(rows), 8), device=rows.device),)
+                return type("Generated", (), {"sequences": sequences, "scores": scores})()
+
+        model = Model()
+        candidates, _ = _sample_candidates(model, Tokenizer(), [1, 3], count=8,
+            max_tokens=1, seed=17)
+        self.assertEqual(model.received_batch_size, 1)
+        self.assertEqual(len(candidates), 8)
 
     def test_response_scoring_retokenizes_text_and_includes_partial_blocks(self):
         class Tokenizer:

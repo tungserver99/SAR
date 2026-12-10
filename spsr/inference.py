@@ -63,7 +63,8 @@ def _sample_candidates(model, tokenizer, prefix_ids: list[int], count: int, max_
         raise ValueError("SPSR_GENERATION_SHAPE_INVALID")
     device = next(model.parameters()).device
     prompt = torch.as_tensor(prefix_ids, device=device, dtype=torch.long).reshape(1, -1)
-    input_ids = prompt.expand(count, -1).contiguous()
+    # `generate` expands a batch of one by `num_return_sequences` internally.
+    input_ids = prompt.contiguous()
     attention_mask = torch.ones_like(input_ids)
     pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     if pad_id is None:
