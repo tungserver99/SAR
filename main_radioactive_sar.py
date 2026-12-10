@@ -48,7 +48,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="KLRD-RS SAR V1 radioactive fingerprinting")
     parser.add_argument("--mode", required=True,
         choices=("inspect", "calibrate", "generate", "sft", "evaluate", "report", "verify-teacher", "diagnose",
-                 "psar-calibrate", "psar-generate", "psar-verify-teacher", "psar-report"))
+                 "psar-calibrate", "psar-generate", "psar-verify-teacher", "psar-report",
+                 "spsr-teacher", "spsr-student"))
     parser.add_argument("--repo-root", "--artifact-root", dest="repo_root",
         help="SAR-local portable artifact bundle; defaults to ./portable_bundle (no KLRD_RS checkout needed)")
     parser.add_argument("--output", help="isolated run directory; default: <SAR folder>/radioactive_sar_runs/pilot_001")
@@ -63,8 +64,9 @@ def run_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     root = resolve_repo_root(args.repo_root)
+    default_run_name = "spsr_pilot_001" if args.mode.startswith("spsr-") else "pilot_001"
     output = validate_output_path(root, Path(args.output).resolve() if args.output else
-                                  Path(__file__).resolve().parent / "radioactive_sar_runs" / "pilot_001")
+                                  Path(__file__).resolve().parent / "radioactive_sar_runs" / default_run_name)
     stage_name = args.mode + (f" ({args.arm})" if args.arm else "")
     started = time.perf_counter()
     _log_progress(stage_name, detail="started")
@@ -96,6 +98,13 @@ def run_cli(argv: list[str] | None = None) -> int:
             result = run_psar_teacher_verification(root, output)
         elif args.mode == "psar-report":
             result = run_psar_report(output)
+        elif args.mode == "spsr-teacher":
+            from spsr.pipeline import run_teacher
+            result = run_teacher(root, output, train_prompts_path=args.train_prompts,
+                                 eval_prompts_path=args.eval_prompts)
+        elif args.mode == "spsr-student":
+            from spsr.pipeline import run_student
+            result = run_student(root, output)
         else:
             result = run_report(output, repo_root=root)
         _log_progress(stage_name, detail=f"completed in {time.perf_counter() - started:.1f}s")

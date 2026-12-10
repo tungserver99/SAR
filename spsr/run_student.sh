@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+python main_radioactive_sar.py --mode spsr-student --output radioactive_sar_runs/spsr_pilot_001

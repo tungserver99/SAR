@@ -49,4 +49,19 @@ P-SAR is an independent pilot under `radioactive_sar_runs/psar_pilot_001/`; it d
 bash run_projected_sar.sh
 ```
 
-The launcher builds the vocabulary carrier from the first 96 frozen E1 contexts, calibrates one lambda on those contexts and the 32 frozen calibration keys, checks it on the remaining 32 contexts, and generates 2,200 teacher responses. It text-verifies the first 1,000 train responses before allowing the existing text-only LoRA SFT and held-out evaluation stages to run. If the Q=1,000 teacher result does not pass alpha=0.01, the launcher stops before SFT and saves a partial report. Generation batches and SFT checkpoints use the existing resume behavior. Results are written to `radioactive_sar_runs/psar_pilot_001/report/summary.md` and `summary.json`.
+
+## Run the independent SPSR method
+
+SPSR implements Stable Principal Subspace Radioactivity in `spsr/`; it does not modify or reuse SAR/P-SAR carrier algorithms. Upload the ignored `portable_bundle/` directory, then run the teacher-first stage:
+
+```bash
+bash spsr/run_teacher.sh
+```
+
+This performs the SPSR carrier/key/beta calibration, creates clean and marked Qwen datasets, and evaluates teacher text with the frozen text-only Qwen feature verifier. Outputs are saved under `radioactive_sar_runs/spsr_pilot_001/`. The report records the predeclared teacher gate; if it passes, start clean-versus-marked student distillation and held-out verification with:
+
+```bash
+bash spsr/run_student.sh
+```
+
+The student stage reuses the existing response-only LoRA SFT implementation for both datasets, then text-verifies free Llama generations using the same saved Qwen references. JSON, CSV, Markdown and feature-shift plots are written under the SPSR run folder. Both stages resume from verified saved batches and calibration artifacts. They require the server's model dependencies and GPU. The SPSR CPU logic tests do not load models or invoke the GPU.

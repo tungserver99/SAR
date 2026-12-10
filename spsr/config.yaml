@@ -1,0 +1,43 @@
+teacher:
+  model_id: Qwen/Qwen2.5-3B-Instruct
+  revision: aa8e72537993ba99e69dfaafa59ed015b17504d1
+student:
+  model_id: meta-llama/Llama-3.2-3B-Instruct
+  revision: null
+carrier:
+  dimension: 32
+  feature_layer: middle
+  calibration_prompts: 512
+  continuations_per_prefix: 8
+  block_size: 32
+  candidates_per_block: 8
+  candidate_kl_nats_per_block: 0.5
+  whitening_epsilon: 0.00001
+sampling:
+  temperature: 1.0
+  top_p: 1.0
+  max_response_tokens: 512
+  candidates_per_block: 8
+  reference_responses_per_prompt: 4
+  microbatch: 8
+evaluation:
+  query_budgets: [10, 20, 50, 100, 200, 500, 1000]
+  teacher_gate_q: 1000
+  teacher_gate_p_max: 0.0001
+sft:
+  train_samples: 2000
+  validation_samples: 200
+  epochs: 1
+  lora_rank: 16
+  effective_batch_size: 16
+  gradient_checkpointing: true
+  autocast: bfloat16
+  optimizer: inherited from sar_pipeline.run_sft (AdamW, learning_rate=1e-5, weight_decay=0)
+  max_sequence_length: 4096
+  loss: response-only causal language modeling cross-entropy
+seeds:
+  calibration_generation: 2026121001
+  key: 2026121002
+  teacher_generation: 2026121003
+  references: 2026121004
+  student_generation: 2026121005
