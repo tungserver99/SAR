@@ -7,7 +7,8 @@ import torch
 from spsr.carrier import fit_stable_subspace, transform_features
 from spsr.feature_extractor import mean_pool, partition_blocks
 from spsr.generator import calibrate_beta, candidate_probabilities, select_candidate
-from spsr.inference import _sample_candidates, generate_student_response, response_features
+from spsr.inference import (_sample_candidates, chat_prompt_ids,
+                            generate_student_response, response_features)
 from spsr.statistics import aggregate_query_groups, exact_rademacher_tail
 
 
@@ -110,6 +111,13 @@ class SPSRCoreTests(unittest.TestCase):
         self.assertEqual(row["generated_token_count"], 2)
         self.assertTrue(row["eos_terminated"])
         self.assertTrue(row["roundtrip_equal"])
+
+    def test_chat_prompt_ids_accepts_transformers_mapping_output(self):
+        class Tokenizer:
+            def apply_chat_template(self, messages, add_generation_prompt, tokenize):
+                return {"input_ids": [[101, 202, 303]]}
+
+        self.assertEqual(chat_prompt_ids(Tokenizer(), "hello"), [101, 202, 303])
 
     def test_candidate_sampling_returns_count_sequences_for_one_prompt(self):
         class Tokenizer:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Mapping
 from contextlib import nullcontext
 from typing import Any
 
@@ -21,8 +22,24 @@ def deterministic_seed(seed: int, *parts: Any) -> int:
 
 
 def chat_prompt_ids(tokenizer, prompt: str) -> list[int]:
-    return [int(token) for token in tokenizer.apply_chat_template(
-        [{"role": "user", "content": prompt}], add_generation_prompt=True, tokenize=True)]
+    encoded = tokenizer.apply_chat_template(
+        [{"role": "user", "content": prompt}], add_generation_prompt=True, tokenize=True)
+    if isinstance(encoded, Mapping):
+        if "input_ids" not in encoded:
+            raise ValueError("SPSR_CHAT_TEMPLATE_OUTPUT_MISSING_INPUT_IDS")
+        encoded = encoded["input_ids"]
+    if hasattr(encoded, "tolist"):
+        encoded = encoded.tolist()
+    if isinstance(encoded, tuple):
+        encoded = list(encoded)
+    if encoded and isinstance(encoded[0], (list, tuple)):
+        if len(encoded) != 1:
+            raise ValueError("SPSR_CHAT_TEMPLATE_EXPECTED_ONE_PROMPT")
+        encoded = encoded[0]
+    try:
+        return [int(token) for token in encoded]
+    except (TypeError, ValueError) as exc:
+        raise ValueError("SPSR_CHAT_TEMPLATE_OUTPUT_INVALID_INPUT_IDS") from exc
 
 
 def load_teacher(config: dict[str, Any]):
