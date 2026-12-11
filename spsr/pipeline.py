@@ -249,10 +249,18 @@ def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
         if not cached:
             view_a, view_b, valid, batch_positions, batch_candidate_ids = [], [], [], [], []
             for local, row in enumerate(batch_prompts):
+                prompt_index = start + local
+                completed_prompts = prompt_index
+                _log_progress("SPSR carrier calibration", completed_prompts, len(prompts),
+                    f"prompt {prompt_index + 1}/{len(prompts)}: starting clean natural response (up to {config['sampling']['max_response_tokens']} tokens)",
+                    started_at=started)
                 prefix = chat_prompt_ids(tokenizer, row["prompt"])
                 natural = clean_natural_response(model, tokenizer, prefix,
                     int(config["sampling"]["max_response_tokens"]),
                     deterministic_seed(config["seeds"]["calibration_generation"], row["prompt_id"], "natural"))
+                _log_progress("SPSR carrier calibration", completed_prompts, len(prompts),
+                    f"prompt {prompt_index + 1}: clean response done ({len(natural)} tokens); sampling {candidates_per_prefix} continuations",
+                    started_at=started)
                 position_schedule = (16, 32, 48, 64, 96, 128, 192, 256)
                 requested = position_schedule[(start + local) % len(position_schedule)]
                 position = min(requested, len(natural))
@@ -260,6 +268,9 @@ def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
                 candidate_ids, _ = _sample_candidates(model, tokenizer, candidate_prefix,
                     candidates_per_prefix, int(cfg["block_size"]),
                     deterministic_seed(config["seeds"]["calibration_generation"], row["prompt_id"], "continuations"))
+                _log_progress("SPSR carrier calibration", completed_prompts, len(prompts),
+                    f"prompt {prompt_index + 1}: continuations sampled; extracting paired hidden-state views",
+                    started_at=started)
                 a, b, pair_valid = extractor.continuation_views([candidate_prefix] * candidates_per_prefix, candidate_ids)
                 view_a.append(a.numpy()); view_b.append(b.numpy()); valid.append(pair_valid.numpy())
                 batch_positions.append(position)
@@ -267,6 +278,9 @@ def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
                 for j, tokens in enumerate(candidate_ids):
                     padded[j, :min(len(tokens), padded.shape[1])] = tokens[:padded.shape[1]]
                 batch_candidate_ids.append(padded)
+                _log_progress("SPSR carrier calibration", prompt_index + 1, len(prompts),
+                    f"prompt {prompt_index + 1}/{len(prompts)} complete; {int(pair_valid.sum())}/{candidates_per_prefix} valid candidate pairs",
+                    started_at=started)
             a_np, b_np, valid_np = np.asarray(view_a), np.asarray(view_b), np.asarray(valid)
             arrays_a.append(a_np); arrays_b.append(b_np); arrays_valid.append(valid_np)
             positions.extend(batch_positions); candidate_rows.extend(batch_candidate_ids)
@@ -279,12 +293,14 @@ def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
             os.replace(temp_path, feature_path)
             atomic_json(marker_path, {"identity_sha256": _sha(identity), "sha256": sha256_file(feature_path),
                                       "prompt_ids": batch_ids})
-        _log_progress("SPSR carrier calibration", number + 1, total_batches,
-            f"paired continuations {min(start + len(batch_prompts), len(prompts))}/{len(prompts)}",
+        _log_progress("SPSR calibration checkpoint", number + 1, total_batches,
+            f"saved resumable feature batch; {min(start + len(batch_prompts), len(prompts))}/{len(prompts)} prompts",
             started_at=started)
     all_a, all_b, all_valid = np.concatenate(arrays_a), np.concatenate(arrays_b), np.concatenate(arrays_valid)
+    _log_progress("SPSR Stable PCA", detail="CPU float64 cross-covariance eigendecomposition and whitening started")
     carrier = fit_stable_subspace(all_a, all_b, all_valid,
         dimension=dimension, epsilon=float(cfg["whitening_epsilon"]))
+    _log_progress("SPSR Stable PCA", detail="basis and whitening matrix computed; calibrating candidate-selection beta")
     key_rng = np.random.default_rng(int(config["seeds"]["key"]))
     key = key_rng.choice(np.array([-1.0, 1.0]), size=dimension) / math.sqrt(dimension)
     z = transform_features(all_b.reshape(-1, hidden_dim), carrier).reshape(len(prompts), candidates_per_prefix, dimension)
@@ -292,6 +308,7 @@ def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
     scores[~all_valid] = 0.0
     beta, beta_trace = calibrate_beta(scores,
         target_kl=float(cfg["candidate_kl_nats_per_block"]))
+    _log_progress("SPSR calibration", detail=f"carrier frozen; beta={beta:.6g}, candidate KL target={cfg['candidate_kl_nats_per_block']} nats/block")
     manifest = {"schema": "spsr.calibration.v1", "identity": identity,
         "carrier_dimension": dimension, "feature_layer": layer_index,
         "hidden_dim": hidden_dim, "layer_count": layer_count,
@@ -479,7 +496,9 @@ def run_teacher(repo_root: str | Path, output: str | Path,
     _guard_spsr_output(out)
     cohorts = prepare_spsr_cohorts(root, out, train_prompts_path, eval_prompts_path,
         calibration_count=int(config["carrier"]["calibration_prompts"]))
+    _log_progress("SPSR teacher", detail="cohorts ready; loading pinned Qwen teacher and tokenizer")
     model, tokenizer, teacher_revision = load_teacher(config)
+    _log_progress("SPSR teacher", detail=f"teacher loaded at revision {teacher_revision}; preparing calibration")
     calibration_paths = [out / "calibration" / name for name in
         ("manifest.json", "carrier.npz", "key_private.npy")]
     present = [path.is_file() for path in calibration_paths]
