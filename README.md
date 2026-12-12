@@ -50,32 +50,18 @@ bash run_projected_sar.sh
 ```
 
 
-## Run the independent SPSR method
+## Run SPSR rank-128 student distillation
 
-SPSR implements Stable Principal Subspace Radioactivity in `spsr/`; it does not modify or reuse SAR/P-SAR carrier algorithms. Upload the ignored `portable_bundle/` directory, then run the teacher-first stage:
-
-```bash
-bash spsr/run_teacher.sh
-```
-
-This performs the SPSR carrier/key/beta calibration, creates clean and marked Qwen datasets, and evaluates teacher text with the frozen text-only Qwen feature verifier. Outputs are saved under `radioactive_sar_runs/spsr_pilot_001/`. The report records the predeclared teacher gate; if it passes, start clean-versus-marked student distillation and held-out verification with:
+SPSR implements Stable Principal Subspace Radioactivity in `spsr/`; it does not change SAR/P-SAR methods. The teacher pilot in `radioactive_sar_runs/spsr_pilot_001/` is already complete. The requested rank-128, three-epoch comparison is started with this one command:
 
 ```bash
 bash spsr/run_student.sh
 ```
 
-The student stage reuses the existing response-only LoRA SFT implementation for both datasets, then text-verifies free Llama generations using the same saved Qwen references. JSON, CSV, Markdown and feature-shift plots are written under the SPSR run folder. Both stages resume from verified saved batches and calibration artifacts. They require the server's model dependencies and GPU. The SPSR CPU logic tests do not load models or invoke the GPU.
+The launcher creates `radioactive_sar_runs/spsr_pilot_001_r128_e3/` and initializes it from the completed pilot. It reuses the frozen teacher responses, carrier, whitening matrix, key, beta, cohorts, teacher evaluation, clean references and features, plus Original Llama responses/features. It does not copy old rank-16 adapters or distilled-student outputs. The new output remains separate, so `spsr_pilot_001/` is preserved.
 
-Generation receipts remain eight prompts wide. On a single L40, teacher inference starts with a 32-request microbatch, student inference with 16, and feature extraction with 128 blocks; CUDA OOM automatically halves the active chunk and retries. Clean references keep all four independent responses per prompt and use direct beta-zero block sampling. That is distributionally equivalent to uniform selection among the previous eight clean candidates, but it is not bitwise identical; new batch receipts record this RNG/backend provenance. Previously verified batches remain eligible for reuse.
+Both Clean and SPSR students train from the frozen Llama base with LoRA rank/alpha 128, dropout 0.05, learning rate `1e-4`, effective batch 8 and three epochs (750 optimizer steps each). Validation selects the saved adapter checkpoint. The frozen Qwen verifier, evaluation prompts, query budgets and `1e-4` detection threshold are unchanged. The report includes p-value, directional score, cosine, bit accuracy, AUC, TPR and FPR.
 
-Both launchers use a 23-hour runtime budget by default and pause at atomic generation or feature checkpoints with a 15-minute PBS margin. The pipeline reuses verified calibration, generation, feature and SFT checkpoints automatically; rerunning the same launcher resumes at the first unfinished batch. No benchmark-only run or environment-variable setup is required. Run only:
+The student stage automatically resumes verified generation, feature and SFT checkpoints and saves before the default 23-hour runtime budget, leaving a 15-minute PBS margin. The existing `run_spsr_student.pbs` remains usable without edits. No benchmark run, environment-variable setup, data copying or checkpoint migration is required. SPSR CPU tests exercise logic without loading models or invoking the GPU.
 
-```bash
-bash spsr/run_teacher.sh
-```
-
-After teacher evaluation completes, run:
-
-```bash
-bash spsr/run_student.sh
-```
+The existing teacher-first launcher remains available for a separate teacher pilot; it is not part of this student run. Existing inference optimizations, batched generation, optimized beta-zero sampling, GPU feature pooling and automatic OOM fallback remain enabled. On a single L40, the pipeline uses the existing teacher/student inference microbatches and retries smaller batches after CUDA OOM.

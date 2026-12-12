@@ -7,10 +7,50 @@ import numpy as np
 
 from sar_pipeline import (aggregate_sar_scores, atomic_json, load_latest_sft_checkpoint,
                           response_only_labels, sha256_file, _load_verified_calibration,
-                          _sft_tokenized_example)
+                          _sft_tokenized_example, _sft_training_parameters,
+                          _deterministic_sft_order, _resume_identity)
 
 
 class SarSftTests(unittest.TestCase):
+    def test_sft_parameters_keep_legacy_defaults_and_derive_r128_e3_steps(self):
+        legacy = _sft_training_parameters(2000, 4096)
+        self.assertEqual(legacy["lora_rank"], 16)
+        self.assertEqual(legacy["lora_alpha"], 32)
+        self.assertEqual(legacy["learning_rate"], 1e-5)
+        self.assertEqual(legacy["effective_batch_size"], 16)
+        self.assertEqual(legacy["total_optimizer_steps"], 125)
+
+        configured = _sft_training_parameters(2000, 4096, {
+            "epochs": 3, "lora_rank": 128, "lora_alpha": 128, "lora_dropout": 0.05,
+            "learning_rate": 1e-4, "effective_batch_size": 8, "optimizer": "AdamW",
+            "weight_decay": 0, "gradient_checkpointing": True, "autocast": "bfloat16",
+            "total_optimizer_steps": 750})
+        self.assertEqual(configured["total_optimizer_steps"], 750)
+        self.assertEqual(configured["epochs"], 3)
+
+    def test_sft_epoch_order_is_deterministic_and_shuffles_each_epoch(self):
+        first = _deterministic_sft_order(32, epochs=3, seed=123)
+        second = _deterministic_sft_order(32, epochs=3, seed=123)
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 96)
+        self.assertEqual(set(first[:32]), set(range(32)))
+        self.assertEqual(set(first[32:64]), set(range(32)))
+        self.assertNotEqual(first[:32], first[32:64])
+
+    def test_legacy_default_sft_identity_remains_compatible_after_parameterization(self):
+        old = {"arm": "clean", "base_model": "llama", "resolved_revision": "a" * 40,
+            "klrd_rs_source_commit": "b" * 40, "seed": 2026120303,
+            "lora": {"r": 16, "alpha": 32, "dropout": 0.0,
+                "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]},
+            "loss": "response-only standard next-token cross entropy",
+            "objective_excludes_teacher_logits": True, "source_data_sha256": "c" * 64,
+            "max_sequence_length": 4096, "teacher_responses_sha256": "d" * 64,
+            "training_protocol": "text_only_lora_response_ce_v1"}
+        params = _sft_training_parameters(2000, 4096)
+        new = dict(old, training_hyperparameters=params,
+            training_protocol="text_only_lora_response_ce_v2")
+        self.assertEqual(_resume_identity(old), _resume_identity(new))
+
     def test_response_only_labels_mask_prompt_and_keep_assistant_eos(self):
         example = response_only_labels([11, 12, 13], [11, 12, 13, 21, 22, 2])
         self.assertEqual(example["input_ids"], [11, 12, 13, 21, 22, 2])

@@ -13,12 +13,58 @@ from spsr.generator import calibrate_beta, candidate_probabilities, select_candi
 from spsr.inference import (_sample_candidates, _sample_candidates_batch, chat_prompt_ids,
                             SPSRDecoder, _chunks_with_oom_fallback, generate_student_response,
                             generate_student_responses_batch, response_features)
-from spsr.statistics import aggregate_query_groups, exact_rademacher_tail
+from spsr.statistics import aggregate_query_groups, compare_populations, exact_rademacher_tail
 from spsr.pipeline import (_generate_population, _response_features_with_progress,
-                           _reusable_batch, _write_batch, SPSRCheckpointedPause)
+                           _reusable_batch, _write_batch, SPSRCheckpointedPause,
+                           _copy_spsr_student_artifacts, load_config)
 
 
 class SPSRCoreTests(unittest.TestCase):
+    def test_r128_e3_spsr_config_has_requested_values(self):
+        config = load_config()
+        self.assertEqual(config["sft"]["train_samples"], 2000)
+        self.assertEqual(config["sft"]["validation_samples"], 200)
+        self.assertEqual(config["sft"]["epochs"], 3)
+        self.assertEqual(config["sft"]["lora_rank"], 128)
+        self.assertEqual(config["sft"]["lora_alpha"], 128)
+        self.assertEqual(config["sft"]["lora_dropout"], 0.05)
+        self.assertEqual(config["sft"]["learning_rate"], 1e-4)
+        self.assertEqual(config["sft"]["effective_batch_size"], 8)
+        self.assertEqual(config["sft"]["total_optimizer_steps"], 750)
+
+    def test_student_artifact_initializer_reuses_only_teacher_and_original_llama(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source, destination = root / "spsr_pilot_001", root / "spsr_pilot_001_r128_e3"
+            expected = ["calibration/carrier.npz", "cohorts/manifest.json",
+                "generation/clean/responses.jsonl", "generation/marked/responses.jsonl",
+                "generation/clean_references/responses.jsonl", "generation/original_llama/responses.jsonl",
+                "features/clean_references.npz", "features/original_llama.npz",
+                "teacher_evaluation.json", "provenance/student_model.json"]
+            for relative in expected + ["sft/clean/adapter/adapter_model.safetensors",
+                                        "generation/clean_distilled_llama/responses.jsonl"]:
+                path = source / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(relative, encoding="utf-8")
+            _copy_spsr_student_artifacts(source, destination)
+            self.assertTrue(all((destination / relative).is_file() for relative in expected))
+            self.assertFalse((destination / "sft/clean/adapter/adapter_model.safetensors").exists())
+            self.assertFalse((destination / "generation/clean_distilled_llama/responses.jsonl").exists())
+
+    def test_student_auc_uses_original_and_clean_student_negative_controls(self):
+        key = np.array([1.0, -1.0]) / np.sqrt(2.0)
+        negative = np.zeros((40, 2))
+        marked_student = np.tile(key * 10.0, (40, 1))
+        comparison = compare_populations({
+            "clean_qwen": np.tile(key * 100.0, (40, 1)),
+            "marked_qwen": np.tile(key * 5.0, (40, 1)),
+            "original_llama": negative,
+            "clean_distilled_llama": np.tile(key * 1.0, (40, 1)),
+            "spsr_distilled_llama": marked_student,
+        }, np.zeros_like(negative), key, budgets=(20,))
+        row = comparison["comparisons"][0]
+        self.assertEqual(row["student_spsr_vs_original_and_clean_distilled_auc"], 1.0)
+
     def test_beta_zero_batch_stops_each_request_independently(self):
         class Tokenizer:
             eos_token_id = 2

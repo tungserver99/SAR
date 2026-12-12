@@ -31,12 +31,17 @@ evaluation:
 sft:
   train_samples: 2000
   validation_samples: 200
-  epochs: 1
-  lora_rank: 16
-  effective_batch_size: 16
+  epochs: 3
+  lora_rank: 128
+  lora_alpha: 128
+  lora_dropout: 0.05
+  learning_rate: 0.0001
+  effective_batch_size: 8
+  total_optimizer_steps: 750
+  optimizer: AdamW
+  weight_decay: 0.0
   gradient_checkpointing: true
   autocast: bfloat16
-  optimizer: inherited from sar_pipeline.run_sft (AdamW, learning_rate=1e-5, weight_decay=0)
   max_sequence_length: 4096
   loss: response-only causal language modeling cross-entropy
 seeds:

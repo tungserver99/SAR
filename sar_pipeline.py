@@ -176,6 +176,22 @@ def _resume_identity(value: Any) -> Any:
             result["sampling"].setdefault("seed_protocol", "student-eval-common")
         if "base_model" in result and "source_data_sha256" in result:
             result.setdefault("training_protocol", "text_only_lora_response_ce_v1")
+        if result.get("training_protocol") == "text_only_lora_response_ce_v1" and "lora" in result:
+            legacy_lora = result["lora"]
+            if (legacy_lora.get("r") == 16 and legacy_lora.get("alpha") == 32
+                    and legacy_lora.get("dropout") == 0.0):
+                # v1 hardcoded these historical defaults; normalize them so unchanged
+                # SAR/P-SAR runs can still resume their compatible optimizer checkpoints.
+                result.setdefault("training_hyperparameters", {
+                    "train_samples": 2000, "validation_samples": 200, "epochs": 1,
+                    "lora_rank": 16, "lora_alpha": 32, "lora_dropout": 0.0,
+                    "learning_rate": 1e-5, "effective_batch_size": 16, "optimizer": "AdamW",
+                    "weight_decay": 0.0, "gradient_checkpointing": True, "autocast": "bfloat16",
+                    "max_sequence_length": int(result.get("max_sequence_length", 4096)),
+                    "steps_per_epoch": 125, "total_optimizer_steps": 125,
+                    "target_modules": list(legacy_lora.get("target_modules", [])),
+                    "loss": "response-only standard next-token cross entropy"})
+                result["training_protocol"] = "text_only_lora_response_ce_v2"
         return result
     if isinstance(value, list): return [_resume_identity(item) for item in value]
     if isinstance(value, tuple): return tuple(_resume_identity(item) for item in value)
@@ -1407,7 +1423,70 @@ def _load_training_rows(output: Path, arm: str) -> tuple[list[dict], list[dict]]
              for prompt in validation])
 
 
-def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_length: int = 4096) -> dict[str, Any]:
+SFT_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+
+def _sft_training_parameters(sample_count: int, max_sequence_length: int,
+                             config: dict[str, Any] | None = None,
+                             validation_count: int = 200) -> dict[str, Any]:
+    """Normalize SFT settings while preserving the historical defaults for SAR/P-SAR."""
+    values = {"train_samples": int(sample_count), "validation_samples": int(validation_count),
+        "epochs": 1, "lora_rank": 16, "lora_alpha": 32, "lora_dropout": 0.0,
+        "learning_rate": 1e-5, "effective_batch_size": 16, "optimizer": "AdamW",
+        "weight_decay": 0.0, "gradient_checkpointing": True, "autocast": "bfloat16",
+        "max_sequence_length": int(max_sequence_length)}
+    if config:
+        for key in values:
+            if key in config and key not in ("train_samples", "validation_samples", "max_sequence_length"):
+                values[key] = config[key]
+        for key, actual in (("train_samples", sample_count), ("validation_samples", validation_count)):
+            if key in config and int(config[key]) != int(actual):
+                raise ValueError(f"SFT_{key.upper()}_MISMATCH: configured={config[key]}, actual={actual}")
+        if "max_sequence_length" in config and int(config["max_sequence_length"]) != int(max_sequence_length):
+            raise ValueError("SFT_MAX_SEQUENCE_LENGTH_MISMATCH")
+    for key in ("epochs", "lora_rank", "lora_alpha", "effective_batch_size", "max_sequence_length"):
+        values[key] = int(values[key])
+        if values[key] < 1:
+            raise ValueError(f"SFT_{key.upper()}_MUST_BE_POSITIVE")
+    values["lora_dropout"] = float(values["lora_dropout"])
+    values["learning_rate"] = float(values["learning_rate"])
+    values["weight_decay"] = float(values["weight_decay"])
+    if not 0 <= values["lora_dropout"] < 1 or values["learning_rate"] <= 0 or values["weight_decay"] < 0:
+        raise ValueError("SFT_HYPERPARAMETER_RANGE_INVALID")
+    if values["optimizer"] != "AdamW":
+        raise ValueError("SFT_UNSUPPORTED_OPTIMIZER: expected AdamW")
+    if values["autocast"] not in ("bfloat16", "float16"):
+        raise ValueError("SFT_UNSUPPORTED_AUTOCAST_DTYPE")
+    if not isinstance(values["gradient_checkpointing"], bool):
+        raise ValueError("SFT_GRADIENT_CHECKPOINTING_MUST_BE_BOOLEAN")
+    steps_per_epoch = (sample_count + values["effective_batch_size"] - 1) // values["effective_batch_size"]
+    values["steps_per_epoch"] = steps_per_epoch
+    values["total_optimizer_steps"] = steps_per_epoch * values["epochs"]
+    if config and config.get("total_optimizer_steps") is not None:
+        if int(config["total_optimizer_steps"]) != values["total_optimizer_steps"]:
+            raise ValueError("SFT_TOTAL_OPTIMIZER_STEPS_MISMATCH")
+    values["target_modules"] = list(SFT_TARGET_MODULES)
+    values["loss"] = "response-only standard next-token cross entropy"
+    return values
+
+
+def _deterministic_sft_order(sample_count: int, epochs: int, seed: int) -> list[int]:
+    import random
+    order = []
+    for epoch in range(int(epochs)):
+        epoch_order = list(range(int(sample_count)))
+        random.Random(int(seed) + epoch).shuffle(epoch_order)
+        order.extend(epoch_order)
+    return order
+
+
+class SFTCheckpointedPause(RuntimeError):
+    pass
+
+
+def run_sft(repo_root: str | Path, output: str | Path, arm: str,
+            max_sequence_length: int = 4096, training_config: dict[str, Any] | None = None,
+            pause_requested=None) -> dict[str, Any]:
     import random
     import torch
     root, out = Path(repo_root).resolve(), Path(output).resolve()
@@ -1418,6 +1497,8 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
     from peft import LoraConfig, PeftModel, get_peft_model
 
     train_rows, validation_rows = _load_training_rows(out, arm)
+    sft_parameters = _sft_training_parameters(len(train_rows), max_sequence_length,
+        training_config, validation_count=len(validation_rows))
     profile = _student_profile(root)
     model_id = profile["model_id"]
     revision_lock_path = out / "provenance" / "student_model.json"
@@ -1455,13 +1536,17 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
     source_commit = _git_head(root)
     if source_commit is None: raise ValueError("KLRD_RS_SOURCE_COMMIT_UNRESOLVED: refuse to start SFT without pinning checkout")
     identity = {"arm": arm, "base_model": model_id, "resolved_revision": resolved_revision,
-                "klrd_rs_source_commit": source_commit,
-                "seed": seed, "lora": {"r": 16, "alpha": 32, "dropout": 0.0,
-                    "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]},
-                "loss": "response-only standard next-token cross entropy", "objective_excludes_teacher_logits": True,
-                "source_data_sha256": base_sha, "max_sequence_length": max_sequence_length,
+                "klrd_rs_source_commit": source_commit, "seed": seed,
+                "lora": {"r": sft_parameters["lora_rank"], "alpha": sft_parameters["lora_alpha"],
+                    "dropout": sft_parameters["lora_dropout"],
+                    "target_modules": sft_parameters["target_modules"]},
+                "loss": sft_parameters["loss"],
+                "training_hyperparameters": sft_parameters,
+                "objective_excludes_teacher_logits": True,
+                "source_data_sha256": base_sha,
+                "max_sequence_length": max_sequence_length,
                 "teacher_responses_sha256": sha256_file(out / "generation" / arm / "responses.jsonl"),
-                "training_protocol": "text_only_lora_response_ce_v1"}
+                "training_protocol": "text_only_lora_response_ce_v2"}
     reuse_stage = _stage_identity(sft_dir, identity)
     completion = sft_dir / "complete.json"
     if completion.exists():
@@ -1486,9 +1571,9 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
         if loaded_revision and loaded_revision != resolved_revision:
             raise ValueError("STUDENT_REVISION_LOCK_MISMATCH: loaded model differs from recorded commit")
     model.requires_grad_(False)
-    lora_config = LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, bias="none",
-        task_type="CAUSAL_LM", target_modules=["q_proj", "k_proj", "v_proj", "o_proj",
-                                                "gate_proj", "up_proj", "down_proj"])
+    lora_config = LoraConfig(r=sft_parameters["lora_rank"],
+        lora_alpha=sft_parameters["lora_alpha"], lora_dropout=sft_parameters["lora_dropout"],
+        bias="none", task_type="CAUSAL_LM", target_modules=sft_parameters["target_modules"])
     checkpoint_root = sft_dir / "checkpoints"
     previous_serials = []
     for path in checkpoint_root.glob("resume_*"):
@@ -1503,18 +1588,20 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
         checkpoint_path = None
         model = get_peft_model(model, lora_config)
         progress = {"serial": max(previous_serials, default=0), "cursor": 0, "global_step": 0,
-                    "order": list(range(len(encoded_train))), "train_losses": [],
+                    "order": _deterministic_sft_order(len(encoded_train), sft_parameters["epochs"], seed),
+                    "train_losses": [],
                     "best_validation_CE": None, "best_checkpoint_serial": None}
-        random.Random(seed).shuffle(progress["order"])
     trainable = [(name, parameter) for name, parameter in model.named_parameters() if parameter.requires_grad]
     if not trainable or any("lora_" not in name for name, _ in trainable):
         raise RuntimeError("SFT_TRAINABLE_PARAMETER_POLICY_VIOLATION: only LoRA matrices may train")
     if any(parameter.dtype != torch.float32 for parameter in model.parameters()):
         raise RuntimeError("SFT_BASE_MUST_REMAIN_FP32")
     model.config.use_cache = False
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    model.enable_input_require_grads()
-    optimizer = torch.optim.AdamW([parameter for _, parameter in trainable], lr=1e-5, weight_decay=0.0)
+    if sft_parameters["gradient_checkpointing"]:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.enable_input_require_grads()
+    optimizer = torch.optim.AdamW([parameter for _, parameter in trainable],
+        lr=sft_parameters["learning_rate"], weight_decay=sft_parameters["weight_decay"])
     if checkpoint_path is not None:
         runtime = torch.load(checkpoint_path / "runtime.pt", map_location="cpu", weights_only=False)
         optimizer.load_state_dict(runtime["optimizer"])
@@ -1522,20 +1609,25 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
         torch.cuda.set_rng_state_all(runtime["cuda_rng"])
     model.train()
     order = progress["order"]
-    total_steps = (len(order) + 15) // 16
+    total_steps = sft_parameters["total_optimizer_steps"]
+    autocast_dtype = torch.bfloat16 if sft_parameters["autocast"] == "bfloat16" else torch.float16
     training_started = time.monotonic()
     starting_step = int(progress["global_step"])
     _log_progress("Llama text-only SFT", detail=(
         f"resuming at optimizer step {progress['global_step']}/{total_steps}"))
-    for start in range(int(progress["cursor"]), len(order), 16):
-        batch_ids = order[start:start + 16]
+    cursor = int(progress["cursor"])
+    while cursor < len(order):
+        epoch_offset = cursor % len(encoded_train)
+        batch_size = min(sft_parameters["effective_batch_size"], len(encoded_train) - epoch_offset)
+        start = cursor
+        batch_ids = order[start:start + batch_size]
         optimizer.zero_grad(set_to_none=True)
         for index in batch_ids:
             example = encoded_train[index]
             ids = torch.tensor([example["input_ids"]], dtype=torch.long, device="cuda")
             labels = torch.tensor([example["labels"]], dtype=torch.long, device="cuda")
             mask = torch.ones_like(ids)
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            with torch.autocast(device_type="cuda", dtype=autocast_dtype):
                 loss = model(input_ids=ids, attention_mask=mask, labels=labels, use_cache=False).loss
             if not torch.isfinite(loss): raise RuntimeError("NONFINITE_RESPONSE_CE")
             progress["train_losses"].append(float(loss.detach()))
@@ -1544,12 +1636,14 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
         if not torch.isfinite(grad_norm) or float(grad_norm) == 0: raise RuntimeError("SFT_LORA_GRADIENT_INVALID")
         optimizer.step()
         progress["global_step"] += 1
-        progress["cursor"] = start + len(batch_ids)
+        cursor = start + len(batch_ids)
+        progress["cursor"] = cursor
         mean_batch_loss = sum(progress["train_losses"][-len(batch_ids):]) / len(batch_ids)
         _log_progress("Llama text-only SFT step", progress["global_step"], total_steps,
                       f"batch loss={mean_batch_loss:.4f}", started_at=training_started,
                       completed_before=starting_step)
-        if progress["global_step"] % 25 == 0 or progress["cursor"] == len(order):
+        pause_now = bool(pause_requested and pause_requested())
+        if (progress["global_step"] % 25 == 0 or progress["cursor"] == len(order) or pause_now):
             model.eval()
             checkpoint_val_losses = []
             _log_progress("SFT validation", detail="scoring 200 validation responses")
@@ -1557,7 +1651,7 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
                 for example in encoded_val:
                     ids = torch.tensor([example["input_ids"]], dtype=torch.long, device="cuda")
                     labels = torch.tensor([example["labels"]], dtype=torch.long, device="cuda")
-                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    with torch.autocast(device_type="cuda", dtype=autocast_dtype):
                         value = model(input_ids=ids, attention_mask=torch.ones_like(ids), labels=labels,
                                       use_cache=False).loss
                     checkpoint_val_losses.append(float(value))
@@ -1571,6 +1665,8 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
                 progress["best_checkpoint_serial"] = next_serial
             model.train()
             checkpoint_path = save_sft_checkpoint(root, checkpoint_root, model, optimizer, progress, identity)
+        if pause_requested and pause_requested():
+            raise SFTCheckpointedPause(f"SFT {arm}; saved optimizer step {progress['global_step']}")
     best_serial = progress.get("best_checkpoint_serial")
     if best_serial is None: raise RuntimeError("SFT_BEST_VALIDATION_CHECKPOINT_MISSING")
     best_checkpoint = checkpoint_root / f"resume_{int(best_serial):08d}"
@@ -1585,7 +1681,7 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
             for example in encoded_val:
                 ids = torch.tensor([example["input_ids"]], dtype=torch.long, device="cuda")
                 labels = torch.tensor([example["labels"]], dtype=torch.long, device="cuda")
-                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                with torch.autocast(device_type="cuda", dtype=autocast_dtype):
                     value = model(input_ids=ids, attention_mask=torch.ones_like(ids), labels=labels,
                                   use_cache=False).loss
                 latest_validation_losses.append(float(value))
@@ -1608,6 +1704,8 @@ def run_sft(repo_root: str | Path, output: str | Path, arm: str, max_sequence_le
         "adapter_path": str(adapter_dir),
         "train_examples": len(train_rows), "validation_examples": len(validation_rows),
         "optimizer_steps": int(progress["global_step"]),
+        "selected_optimizer_step": int(checkpoint_meta.get("global_step", -1)),
+        "selected_checkpoint_serial": int(best_serial),
         "mean_train_CE": sum(progress["train_losses"]) / len(progress["train_losses"]),
         "mean_validation_CE": float(progress["best_validation_CE"]),
         "validation_response_tokens": sum(sum(label != -100 for label in row["labels"]) for row in encoded_val),
