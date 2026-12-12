@@ -40,9 +40,7 @@ _SPSR_NEW_BATCHES = 0
 
 
 def _pause_if_deadline(stage: str) -> None:
-    hours = os.environ.get("SPSR_MAX_RUNTIME_HOURS")
-    if not hours:
-        return
+    hours = os.environ.get("SPSR_MAX_RUNTIME_HOURS") or "23"
     try:
         budget = float(hours) * 3600
     except ValueError as exc:
