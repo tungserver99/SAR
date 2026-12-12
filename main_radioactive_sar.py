@@ -111,6 +111,12 @@ def run_cli(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False, default=str))
         return 0
     except Exception as exc:
+        from spsr.pipeline import SPSRCheckpointedPause
+        if isinstance(exc, SPSRCheckpointedPause):
+            _log_progress(stage_name, detail=str(exc))
+            print(json.dumps({"status": "CHECKPOINTED_PAUSED", "stage": exc.stage,
+                "resume": "rerun the same command with the same output directory"}, ensure_ascii=False, indent=2))
+            return 0
         _log_progress(stage_name, detail=f"failed after {time.perf_counter() - started:.1f}s")
         print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
         return 2

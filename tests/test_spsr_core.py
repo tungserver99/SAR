@@ -1,5 +1,8 @@
 import itertools
+import tempfile
 import unittest
+from unittest.mock import patch
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -7,12 +10,235 @@ import torch
 from spsr.carrier import fit_stable_subspace, transform_features
 from spsr.feature_extractor import mean_pool, partition_blocks
 from spsr.generator import calibrate_beta, candidate_probabilities, select_candidate
-from spsr.inference import (_sample_candidates, chat_prompt_ids,
-                            generate_student_response, response_features)
+from spsr.inference import (_sample_candidates, _sample_candidates_batch, chat_prompt_ids,
+                            SPSRDecoder, _chunks_with_oom_fallback, generate_student_response,
+                            generate_student_responses_batch, response_features)
 from spsr.statistics import aggregate_query_groups, exact_rademacher_tail
+from spsr.pipeline import (_generate_population, _response_features_with_progress,
+                           _reusable_batch, _write_batch, SPSRCheckpointedPause)
 
 
 class SPSRCoreTests(unittest.TestCase):
+    def test_beta_zero_batch_stops_each_request_independently(self):
+        class Tokenizer:
+            eos_token_id = 2
+            pad_token_id = 0
+            all_special_ids = [0, 2]
+
+            def apply_chat_template(self, messages, add_generation_prompt, tokenize):
+                return [int(messages[0]["content"])]
+
+            def decode(self, tokens, skip_special_tokens, clean_up_tokenization_spaces):
+                return " ".join(str(token) for token in tokens if token not in self.all_special_ids)
+
+            def encode(self, text, add_special_tokens=False):
+                return [int(token) for token in text.split()] if text else []
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.anchor = torch.nn.Parameter(torch.zeros(()))
+                self.config = type("Config", (), {"hidden_size": 1})()
+                self.model = type("Inner", (), {"layers": [torch.nn.Identity()]})()
+                self.batch_sizes = []
+
+            def generate(self, input_ids, attention_mask, **kwargs):
+                self.batch_sizes.append(input_ids.shape[0])
+                last = input_ids.masked_fill(attention_mask == 0, -1)[:, -1]
+                outputs = []
+                for token in last.tolist():
+                    outputs.append([5, 2] if token == 1 else ([6, 6] if token == 2 else [2, 2]))
+                continuation = torch.tensor(outputs, dtype=torch.long, device=input_ids.device)
+                return type("Generated", (), {"sequences": torch.cat([input_ids, continuation], dim=1),
+                    "scores": ()})()
+
+        model = Model()
+        carrier = {"basis": np.ones((1, 1)), "whitening": np.ones((1, 1)), "feature_mean": np.zeros(1)}
+        decoder = SPSRDecoder(model, Tokenizer(), carrier, np.ones(1), beta=0.0,
+            block_size=2, max_response_tokens=4, inference_batch_size=2)
+        rows = decoder.generate_batch([{"prompt": "1", "prompt_id": "a", "seed": 1},
+            {"prompt": "2", "prompt_id": "b", "seed": 2}], beta=0.0, inference_batch_size=2)
+        self.assertEqual(model.batch_sizes, [2, 1])
+        self.assertEqual([row["prompt_id"] for row in rows], ["a", "b"])
+        self.assertEqual([row["block_count"] for row in rows], [1, 2])
+        self.assertTrue(all(row["eos_terminated"] for row in rows))
+
+    def test_legacy_batch_receipt_remains_reusable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            identity = {"method": "old"}
+            rows = [{"prompt_id": "p1", "response": "cached"}]
+            _write_batch(directory, 0, identity, rows)
+            self.assertEqual(_reusable_batch(directory, 0, identity, ["p1"]), rows)
+
+    def test_feature_batch_checkpoint_is_reused_for_identical_sources(self):
+        class Tokenizer:
+            def encode(self, text, add_special_tokens=False):
+                return [int(text)] if text else []
+
+        class Extractor:
+            layer_index = 5
+            calls = 0
+
+            def standalone_block_features(self, blocks):
+                self.calls += 1
+                return torch.tensor([[float(block[0]), 1.0] for block in blocks]), torch.ones(len(blocks), dtype=torch.bool)
+
+        carrier = {"basis": np.eye(2), "whitening": np.eye(2), "feature_mean": np.zeros(2)}
+        extractor = Extractor()
+        with tempfile.TemporaryDirectory() as temp:
+            args = (extractor, Tokenizer(), ["1", "2"], carrier, 32, "test features", Path(temp))
+            first = _response_features_with_progress(*args, source_order=["a", "b"])
+            second = _response_features_with_progress(*args, source_order=["a", "b"])
+        self.assertTrue(np.array_equal(first[0], second[0]))
+        self.assertEqual(extractor.calls, 1)
+
+    def test_generation_pause_happens_after_atomic_checkpoint_and_resume_reuses_it(self):
+        class Decoder:
+            block_size = 32
+            max_response_tokens = 512
+            inference_batch_size = 1
+            calls = 0
+
+            def generate_batch(self, requests, beta, inference_batch_size=None):
+                self.calls += len(requests)
+                return [{"prompt_id": r["prompt_id"], "response": r["prompt"],
+                    "generated_token_count": 1} for r in requests]
+
+        decoder = Decoder()
+        prompts = [{"prompt_id": "a", "prompt": "A"}, {"prompt_id": "b", "prompt": "B"}]
+        with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {"SPSR_STOP_AFTER_NEW_BATCHES": "1"}):
+            with self.assertRaises(SPSRCheckpointedPause):
+                _generate_population(decoder, prompts, Path(temp), {"test": 2}, 3, 0.0, batch_size=1)
+            self.assertTrue((Path(temp) / "batch_00000.complete.json").is_file())
+            with patch.dict("os.environ", {"SPSR_STOP_AFTER_NEW_BATCHES": ""}):
+                _generate_population(decoder, prompts, Path(temp), {"test": 2}, 3, 0.0, batch_size=1)
+        self.assertEqual(decoder.calls, 2)
+    def test_inference_batch_halves_after_oom_and_retries_without_losing_order(self):
+        seen_sizes = []
+
+        def operation(chunk):
+            seen_sizes.append(len(chunk))
+            if len(chunk) > 8:
+                raise RuntimeError("CUDA out of memory")
+            return chunk
+
+        values = list(range(32))
+        self.assertEqual(_chunks_with_oom_fallback(values, 32, operation), values)
+        self.assertEqual(seen_sizes[:3], [32, 16, 8])
+
+    def test_population_batches_repeats_and_restores_prompt_repeat_order(self):
+        class Decoder:
+            block_size = 32
+            max_response_tokens = 512
+            microbatch = 32
+            calls = []
+
+            def generate_batch(self, requests, beta, inference_batch_size=None):
+                self.calls.append((requests, inference_batch_size))
+                return [{"prompt_id": request["prompt_id"], "prompt": request["prompt"],
+                    "response": f"{request['prompt_id']}:{request['repeat_index']}",
+                    "repeat_index": request["repeat_index"]} for request in requests]
+
+        decoder = Decoder()
+        prompts = [{"prompt_id": "a", "prompt": "A"}, {"prompt_id": "b", "prompt": "B"}]
+        with tempfile.TemporaryDirectory() as temp:
+            rows = _generate_population(decoder, prompts, Path(temp), {"test": 1}, 10, 0.0,
+                repeats=4, batch_size=8)
+        self.assertEqual(len(decoder.calls), 1)
+        self.assertEqual(len(decoder.calls[0][0]), 8)
+        self.assertEqual([item["response"] for item in rows[0]["references"]],
+            ["a:0", "a:1", "a:2", "a:3"])
+        self.assertEqual([item["response"] for item in rows[1]["references"]],
+            ["b:0", "b:1", "b:2", "b:3"])
+
+    def test_standalone_continuation_retokenizes_visible_text_only(self):
+        from spsr.feature_extractor import MiddleLayerFeatureExtractor
+
+        class Tokenizer:
+            all_special_ids = [0, 2]
+
+            def decode(self, tokens, skip_special_tokens, clean_up_tokenization_spaces):
+                self.decoded = list(tokens)
+                return "visible text"
+
+            def encode(self, text, add_special_tokens):
+                self.encoded = (text, add_special_tokens)
+                return [7, 8]
+
+        extractor = object.__new__(MiddleLayerFeatureExtractor)
+        extractor.tokenizer = Tokenizer()
+        extractor.special_ids = {0, 2}
+        extractor.model = type("Model", (), {"config": type("Config", (), {"hidden_size": 2})()})()
+        extractor._hidden_pooled = lambda sequences, masks=None: (
+            torch.tensor([[3.0, 4.0]] * len(sequences)), torch.ones(len(sequences), dtype=torch.bool))
+        features, valid = extractor.standalone_continuation_features([[1]], [[0, 5, 2]])
+        self.assertEqual(extractor.tokenizer.decoded, [5])
+        self.assertEqual(extractor.tokenizer.encoded, ("visible text", False))
+        self.assertTrue(torch.equal(features, torch.tensor([[3.0, 4.0]])))
+        self.assertEqual(valid.tolist(), [True])
+
+    def test_batched_candidate_sampling_left_pads_and_returns_in_request_order(self):
+        class Tokenizer:
+            pad_token_id = 0
+            eos_token_id = 2
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.anchor = torch.nn.Parameter(torch.zeros(()))
+                self.seen_ids = None
+                self.seen_mask = None
+                self.output_scores = None
+
+            def generate(self, input_ids, attention_mask, output_scores, **kwargs):
+                self.seen_ids = input_ids.clone()
+                self.seen_mask = attention_mask.clone()
+                self.output_scores = output_scores
+                continuation = torch.tensor([[5], [6]], device=input_ids.device)
+                return type("Generated", (), {"sequences": torch.cat([input_ids, continuation], dim=1),
+                    "scores": ()})()
+
+        model = Model()
+        candidates, logps = _sample_candidates_batch(model, Tokenizer(), [[11, 12], [13]],
+            [4, 5], max_tokens=1, temperature=1.0, top_p=1.0, return_logps=False)
+        self.assertEqual(candidates, [[5], [6]])
+        self.assertEqual(logps, [None, None])
+        self.assertEqual(model.seen_ids.tolist(), [[11, 12], [0, 13]])
+        self.assertEqual(model.seen_mask.tolist(), [[1, 1], [0, 1]])
+        self.assertFalse(model.output_scores)
+
+    def test_student_batch_generation_preserves_prompt_order(self):
+        class Tokenizer:
+            eos_token_id = 2
+            pad_token_id = 0
+            all_special_ids = [0, 2]
+
+            def apply_chat_template(self, messages, add_generation_prompt, tokenize):
+                return [int(messages[0]["content"])]
+
+            def decode(self, tokens, skip_special_tokens, clean_up_tokenization_spaces):
+                return str(tokens[0]) if tokens else ""
+
+            def encode(self, text, add_special_tokens):
+                return [int(text)] if text else []
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.anchor = torch.nn.Parameter(torch.zeros(()))
+
+            def generate(self, input_ids, attention_mask, **kwargs):
+                values = input_ids[:, -1:] + 10
+                return type("Generated", (), {"sequences": torch.cat([input_ids, values], dim=1),
+                    "scores": ()})()
+
+        prompts = [{"prompt_id": "a", "prompt": "1"}, {"prompt_id": "b", "prompt": "2"}]
+        rows = generate_student_responses_batch(Model(), Tokenizer(), prompts, seed=17,
+            max_tokens=1, inference_batch_size=2)
+        self.assertEqual([row["prompt_id"] for row in rows], ["a", "b"])
+        self.assertEqual([row["response"] for row in rows], ["11", "12"])
+
     def test_mean_pool_obeys_explicit_continuation_mask_and_empty_rows(self):
         hidden = torch.tensor([[[90.0, 90.0], [1.0, 3.0], [3.0, 5.0]],
                                [[7.0, 8.0], [9.0, 10.0], [11.0, 12.0]]])

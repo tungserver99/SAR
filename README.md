@@ -65,3 +65,20 @@ bash spsr/run_student.sh
 ```
 
 The student stage reuses the existing response-only LoRA SFT implementation for both datasets, then text-verifies free Llama generations using the same saved Qwen references. JSON, CSV, Markdown and feature-shift plots are written under the SPSR run folder. Both stages resume from verified saved batches and calibration artifacts. They require the server's model dependencies and GPU. The SPSR CPU logic tests do not load models or invoke the GPU.
+
+Generation receipts remain eight prompts wide. On a single L40, teacher inference starts with a 32-request microbatch, student inference with 16, and feature extraction with 128 blocks; CUDA OOM automatically halves the active chunk and retries. Clean references keep all four independent responses per prompt and use direct beta-zero block sampling. That is distributionally equivalent to uniform selection among the previous eight clean candidates, but it is not bitwise identical; new batch receipts record this RNG/backend provenance. Previously verified batches remain eligible for reuse.
+
+For PBS jobs, `SPSR_MAX_RUNTIME_HOURS=23` asks the pipeline to pause at an atomic generation or feature checkpoint with a 15-minute scheduler margin. The same launch command resumes from the verified artifacts:
+
+```bash
+SPSR_MAX_RUNTIME_HOURS=23 bash spsr/run_teacher.sh
+SPSR_MAX_RUNTIME_HOURS=23 bash spsr/run_student.sh
+```
+
+To measure just the first missing generation checkpoint (for example, the next clean-reference batch) without proceeding through the full stage, run:
+
+```bash
+SPSR_STOP_AFTER_NEW_BATCHES=1 bash spsr/run_teacher.sh
+```
+
+This exits with `CHECKPOINTED_PAUSED` after writing one new verified batch. Then rerun `bash spsr/run_teacher.sh` without that variable to continue the experiment.

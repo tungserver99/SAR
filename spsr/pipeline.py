@@ -22,9 +22,68 @@ from .data import prepare_spsr_cohorts
 from .feature_extractor import MiddleLayerFeatureExtractor
 from .generator import calibrate_beta
 from .inference import (SPSRDecoder, clean_natural_response, deterministic_seed,
-                        generate_student_response, load_student, load_teacher,
+                        generate_student_response, generate_student_responses_batch, load_student, load_teacher,
                         response_features)
 from .statistics import compare_populations
+
+
+class SPSRCheckpointedPause(RuntimeError):
+    """Raised at an atomic checkpoint boundary when the requested runtime is nearly spent."""
+
+    def __init__(self, stage: str):
+        super().__init__(f"SPSR_CHECKPOINTED_PAUSED: {stage}; rerun the same command to resume")
+        self.stage = stage
+
+
+_SPSR_STARTED_AT: float | None = None
+_SPSR_NEW_BATCHES = 0
+
+
+def _pause_if_deadline(stage: str) -> None:
+    hours = os.environ.get("SPSR_MAX_RUNTIME_HOURS")
+    if not hours:
+        return
+    try:
+        budget = float(hours) * 3600
+    except ValueError as exc:
+        raise ValueError("SPSR_MAX_RUNTIME_HOURS_MUST_BE_NUMERIC") from exc
+    if budget <= 0:
+        raise ValueError("SPSR_MAX_RUNTIME_HOURS_MUST_BE_POSITIVE")
+    if _SPSR_STARTED_AT is not None:
+        # Keep a 15 minute exit margin for PBS shutdown and filesystem flushes.
+        if time.monotonic() - _SPSR_STARTED_AT >= max(0.0, budget - 900):
+            raise SPSRCheckpointedPause(stage)
+
+
+def _pause_after_batch_if_requested(stage: str) -> None:
+    global _SPSR_NEW_BATCHES
+    _SPSR_NEW_BATCHES += 1
+    limit = os.environ.get("SPSR_STOP_AFTER_NEW_BATCHES")
+    if limit:
+        try:
+            requested = int(limit)
+        except ValueError as exc:
+            raise ValueError("SPSR_STOP_AFTER_NEW_BATCHES_MUST_BE_INTEGER") from exc
+        if requested > 0 and _SPSR_NEW_BATCHES >= requested:
+            raise SPSRCheckpointedPause(f"{stage}; stopped after {requested} newly written batch(es)")
+
+
+def _record_inference_provenance(output: Path, stage: str, config: dict[str, Any]) -> None:
+    path = output / "provenance" / "spsr_inference.json"
+    existing = {}
+    if path.is_file():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            existing = {}
+    existing[stage] = {"implementation": "spsr_batched_inference_v1",
+        "rng_protocol": "spsr-batch-rng-v1; deterministic request seeds, stable request ordering within each inference microbatch",
+        "generation_microbatch": int(config["sampling"].get("generation_microbatch", 32)),
+        "student_generation_microbatch": int(config["sampling"].get("student_generation_microbatch", 16)),
+        "feature_microbatch": int(config["sampling"].get("feature_microbatch", 128)),
+        "oom_fallback": "halve microbatch and retry the unfinished chunk",
+        "beta_zero_equivalence": "same clean sampling distribution; not bitwise identical to previous candidate selection"}
+    atomic_json(path, existing)
 
 
 def load_config(path: str | Path | None = None) -> dict[str, Any]:
@@ -125,11 +184,15 @@ def _reusable_batch(directory: Path, number: int, identity: dict[str, Any], expe
     return None
 
 
-def _write_batch(directory: Path, number: int, identity: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+def _write_batch(directory: Path, number: int, identity: dict[str, Any], rows: list[dict[str, Any]],
+                 provenance: dict[str, Any] | None = None) -> None:
     path = directory / f"batch_{number:05d}.jsonl"
     atomic_jsonl(path, rows)
-    atomic_json(path.with_suffix(".complete.json"), {"identity_sha256": _sha(identity),
-        "sha256": sha256_file(path), "prompt_ids": [str(row["prompt_id"]) for row in rows]})
+    receipt = {"identity_sha256": _sha(identity), "sha256": sha256_file(path),
+        "prompt_ids": [str(row["prompt_id"]) for row in rows]}
+    if provenance:
+        receipt["inference_provenance"] = provenance
+    atomic_json(path.with_suffix(".complete.json"), receipt)
 
 
 def _finish_population(directory: Path, rows: list[dict[str, Any]], identity: dict[str, Any]) -> list[dict[str, Any]]:
@@ -161,43 +224,93 @@ def _generate_population(decoder: SPSRDecoder, prompts: list[dict[str, Any]], di
     directory.mkdir(parents=True, exist_ok=True)
     cached = _load_population(directory, identity, prompts)
     if cached is not None:
-        _log_progress(f"SPSR {directory.name}", detail="verified responses reused")
+        _log_progress(f"SPSR {directory.name}", detail=f"verified responses reused; cached batches={(len(prompts) + batch_size - 1) // batch_size}; new batches=0")
         return cached
     all_rows: dict[str, dict[str, Any]] = {}
     batch_count = (len(prompts) + batch_size - 1) // batch_size
     started = time.monotonic()
+    cached_batches = 0
+    generated_tokens = 0
+    new_generation_seconds = 0.0
+    new_batches_started: float | None = None
     for start in range(0, len(prompts), batch_size):
+        _pause_if_deadline(directory.name)
         number = start // batch_size
         batch = prompts[start:start + batch_size]
         ids = [str(row["prompt_id"]) for row in batch]
         reused = _reusable_batch(directory, number, identity, ids)
         if reused is not None:
+            cached_batches += 1
             all_rows.update({str(row["prompt_id"]): row for row in reused})
             _log_progress(f"SPSR {directory.name}", number + 1, batch_count,
-                f"verified batch reused ({min(start + len(batch), len(prompts))}/{len(prompts)} prompts)",
-                started_at=started)
+                f"verified batch reused ({min(start + len(batch), len(prompts))}/{len(prompts)} prompts); "
+                f"cached batches={cached_batches}, new batches={number + 1 - cached_batches}")
             continue
-        results = []
-        for row in batch:
-            response_repeats = []
-            for repeat in range(repeats):
-                item = decoder.generate(row["prompt"], str(row["prompt_id"]),
-                    deterministic_seed(seed, row["prompt_id"], repeat), beta=beta)
-                item["repeat_index"] = repeat
-                response_repeats.append(item)
-            if repeats == 1:
-                result = response_repeats[0]
-                if arm is not None:
-                    result["arm"] = arm
-            else:
-                result = {"prompt_id": str(row["prompt_id"]), "prompt": row["prompt"],
-                          "references": response_repeats}
-            results.append(result)
-        _write_batch(directory, number, identity, results)
+        if new_batches_started is None:
+            new_batches_started = time.monotonic()
+        if hasattr(decoder, "generate_batch"):
+            requests = [{"prompt": row["prompt"], "prompt_id": str(row["prompt_id"]),
+                "repeat_index": repeat,
+                "seed": deterministic_seed(seed, row["prompt_id"], repeat)}
+                for row in batch for repeat in range(repeats)]
+            generation_started = time.monotonic()
+            inference_batch_size = int(getattr(decoder, "inference_batch_size", 32))
+            sampled = decoder.generate_batch(requests, beta=beta,
+                inference_batch_size=inference_batch_size)
+            if len(sampled) != len(requests):
+                raise RuntimeError("SPSR_TEACHER_BATCH_OUTPUT_COUNT_MISMATCH")
+            new_generation_seconds += time.monotonic() - generation_started
+            grouped: dict[str, list[dict[str, Any]]] = {str(row["prompt_id"]): [] for row in batch}
+            for request, item in zip(requests, sampled):
+                item["repeat_index"] = request["repeat_index"]
+                if arm is not None and repeats == 1:
+                    item["arm"] = arm
+                grouped[str(request["prompt_id"])].append(item)
+                generated_tokens += int(item.get("generated_token_count", 0))
+            results = []
+            for row in batch:
+                response_repeats = grouped[str(row["prompt_id"])]
+                if repeats == 1:
+                    result = response_repeats[0]
+                    if arm is not None:
+                        result["arm"] = arm
+                else:
+                    result = {"prompt_id": str(row["prompt_id"]), "prompt": row["prompt"],
+                              "references": response_repeats}
+                results.append(result)
+        else:
+            results = []
+            for row in batch:
+                response_repeats = []
+                for repeat in range(repeats):
+                    item = decoder.generate(row["prompt"], str(row["prompt_id"]),
+                        deterministic_seed(seed, row["prompt_id"], repeat), beta=beta)
+                    item["repeat_index"] = repeat
+                    response_repeats.append(item)
+                if repeats == 1:
+                    result = response_repeats[0]
+                    if arm is not None:
+                        result["arm"] = arm
+                else:
+                    result = {"prompt_id": str(row["prompt_id"]), "prompt": row["prompt"],
+                              "references": response_repeats}
+                results.append(result)
+        _write_batch(directory, number, identity, results, provenance={
+            "implementation": "spsr_batched_beta_zero_v1" if float(beta) == 0 else "spsr_batched_marked_v1",
+            "rng_protocol": "spsr-batch-rng-v1; request-order stable within inference microbatch",
+            "distributionally_equivalent_to_legacy_beta_zero": True if float(beta) == 0 else None,
+            "bitwise_identical_to_legacy": False,
+            "configured_inference_batch_size": inference_batch_size if hasattr(decoder, "generate_batch") else None})
+        _pause_after_batch_if_requested(directory.name)
         all_rows.update({str(row["prompt_id"]): row for row in results})
+        new_batch_count = number + 1 - cached_batches
+        throughput = generated_tokens / max(new_generation_seconds, 1e-9)
+        peak_gb = (float(torch.cuda.max_memory_reserved()) / 1e9 if torch.cuda.is_available() else 0.0)
         _log_progress(f"SPSR {directory.name}", number + 1, batch_count,
-            f"batch complete; {min(start + len(batch), len(prompts))}/{len(prompts)} prompts",
-            started_at=started)
+            f"batch complete; {min(start + len(batch), len(prompts))}/{len(prompts)} prompts; "
+            f"cached batches={cached_batches}, new batches={new_batch_count}, "
+            f"new-token throughput={throughput:.1f} tok/s, peak GPU reserved={peak_gb:.1f} GB",
+            started_at=new_batches_started, completed_before=cached_batches)
     ordered = [all_rows[str(row["prompt_id"])] for row in prompts]
     if repeats != 1:
         # Reference groups are small and are atomically replaced as one artifact.
@@ -267,7 +380,8 @@ def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
                 candidate_prefix = prefix + natural[:position]
                 candidate_ids, _ = _sample_candidates(model, tokenizer, candidate_prefix,
                     candidates_per_prefix, int(cfg["block_size"]),
-                    deterministic_seed(config["seeds"]["calibration_generation"], row["prompt_id"], "continuations"))
+                    deterministic_seed(config["seeds"]["calibration_generation"], row["prompt_id"], "continuations"),
+                    return_logps=False)
                 _log_progress("SPSR carrier calibration", completed_prompts, len(prompts),
                     f"prompt {prompt_index + 1}: continuations sampled; extracting paired hidden-state views",
                     started_at=started)
@@ -347,18 +461,61 @@ def _teacher_population(model, tokenizer, decoder: SPSRDecoder, prompts: list[di
 
 def _response_features_with_progress(extractor: MiddleLayerFeatureExtractor, tokenizer,
                                     responses: list[str], carrier: dict[str, Any],
-                                    block_size: int, label: str) -> tuple[np.ndarray, list[bool], list[int]]:
+                                    block_size: int, label: str, output: Path | None = None,
+                                    source_order: list[str] | None = None
+                                    ) -> tuple[np.ndarray, list[bool], list[int]]:
     from .inference import response_features
     feature_batches, empty_rows, token_counts = [], [], []
     batch_size = 32
     total = (len(responses) + batch_size - 1) // batch_size
-    started = time.monotonic()
+    checkpoint_dir = None
+    feature_identity = None
+    if output is not None:
+        safe_name = "".join(ch if ch.isalnum() else "_" for ch in label.lower()).strip("_")
+        checkpoint_dir = output / "features" / "feature_batches" / safe_name
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        carrier_hash = hashlib.sha256(b"".join(np.ascontiguousarray(carrier[key]).tobytes()
+            for key in ("basis", "whitening", "feature_mean"))).hexdigest()
+        feature_identity = {"response_text_sha256": _sha(responses),
+            "response_order_sha256": _sha(source_order if source_order is not None
+                else [{"index": i, "text": text} for i, text in enumerate(responses)]),
+            "carrier_identity_sha256": carrier_hash, "block_size": int(block_size),
+            "feature_layer": int(extractor.layer_index)}
+    cached_batches = 0
+    new_batches_started: float | None = None
     for number, start in enumerate(range(0, len(responses), batch_size)):
-        feats, empty, counts = response_features(extractor, tokenizer,
-            responses[start:start + batch_size], carrier, block_size)
+        _pause_if_deadline(label)
+        batch_path = checkpoint_dir / f"batch_{number:05d}.npz" if checkpoint_dir else None
+        marker_path = batch_path.with_suffix(".json") if batch_path else None
+        cached = False
+        if batch_path is not None and marker_path is not None:
+            try:
+                marker = json.loads(marker_path.read_text(encoding="utf-8"))
+                if (marker.get("identity_sha256") == _sha(feature_identity)
+                        and marker.get("sha256") == sha256_file(batch_path)):
+                    with np.load(batch_path, allow_pickle=False) as saved:
+                        feats, empty, counts = saved["features"].copy(), saved["empty"].astype(bool).tolist(), saved["counts"].astype(int).tolist()
+                    cached = True
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+                cached = False
+        if not cached:
+            if new_batches_started is None:
+                new_batches_started = time.monotonic()
+            feats, empty, counts = response_features(extractor, tokenizer,
+                responses[start:start + batch_size], carrier, block_size)
+            if batch_path is not None and marker_path is not None:
+                _save_npz(batch_path, features=feats, empty=np.asarray(empty, dtype=np.bool_),
+                          counts=np.asarray(counts, dtype=np.int64))
+                atomic_json(marker_path, {"identity_sha256": _sha(feature_identity),
+                    "sha256": sha256_file(batch_path)})
+        else:
+            cached_batches += 1
         feature_batches.append(feats); empty_rows.extend(empty); token_counts.extend(counts)
         _log_progress(label, number + 1, total,
-            f"scored {min(start + batch_size, len(responses))}/{len(responses)} texts", started_at=started)
+            f"scored {min(start + batch_size, len(responses))}/{len(responses)} texts; "
+            f"{'cached' if cached else 'new'} feature batch; cached batches={cached_batches}, "
+            f"new batches={number + 1 - cached_batches}",
+            started_at=None if cached else new_batches_started, completed_before=cached_batches)
     return np.concatenate(feature_batches), empty_rows, token_counts
 
 
@@ -492,8 +649,12 @@ def run_teacher(repo_root: str | Path, output: str | Path,
                 config_path: str | Path | None = None,
                 train_prompts_path: str | Path | None = None,
                 eval_prompts_path: str | Path | None = None) -> dict[str, Any]:
+    global _SPSR_STARTED_AT, _SPSR_NEW_BATCHES
+    _SPSR_STARTED_AT = time.monotonic()
+    _SPSR_NEW_BATCHES = 0
     root, out, config = Path(repo_root).resolve(), Path(output).resolve(), load_config(config_path)
     _guard_spsr_output(out)
+    _record_inference_provenance(out, "teacher", config)
     cohorts = prepare_spsr_cohorts(root, out, train_prompts_path, eval_prompts_path,
         calibration_count=int(config["carrier"]["calibration_prompts"]))
     _log_progress("SPSR teacher", detail="cohorts ready; loading pinned Qwen teacher and tokenizer")
@@ -514,11 +675,12 @@ def run_teacher(repo_root: str | Path, output: str | Path,
         carrier, key, beta, calibration = _calibrate_carrier(root, out, cohorts["spsr_calibration"],
             config, model, tokenizer, teacher_revision)
     extractor = MiddleLayerFeatureExtractor(model, tokenizer, layer_index=int(calibration["feature_layer"]),
-        microbatch=int(config["sampling"]["microbatch"]))
+        microbatch=int(config["sampling"].get("feature_microbatch", 128)))
     decoder = SPSRDecoder(model, tokenizer, carrier, key, beta,
         block_size=int(config["carrier"]["block_size"]),
         max_response_tokens=int(config["sampling"]["max_response_tokens"]),
-        microbatch=int(config["sampling"]["microbatch"]))
+        microbatch=int(config["sampling"].get("feature_microbatch", 128)),
+        inference_batch_size=int(config["sampling"].get("generation_microbatch", 32)))
     train_rows = cohorts["train"] + cohorts["validation"]
     eval_rows = cohorts["evaluation"]
     dataset_seed = int(config["seeds"]["teacher_generation"])
@@ -540,6 +702,8 @@ def run_teacher(repo_root: str | Path, output: str | Path,
         raise ValueError("SPSR_TEACHER_EVALUATION_COHORT_MUST_HAVE_1000_PROMPTS")
 
     reference_texts, reference_count = _load_reference_texts(references)
+    reference_order = [f"{row['prompt_id']}:{item.get('repeat_index', index)}"
+        for row in references for index, item in enumerate(row["references"])]
     refs_id = {"population": "clean_qwen_references", "carrier_identity": calibration["identity"],
                "prompt_ids_sha256": _sha([str(row["prompt_id"]) for row in eval_rows]),
                "reference_count": reference_count}
@@ -547,7 +711,8 @@ def run_teacher(repo_root: str | Path, output: str | Path,
     ref_features = _load_feature_matrix(ref_path, refs_id)
     if ref_features is None:
         ref_flat_features, _, _ = _response_features_with_progress(extractor, tokenizer,
-            reference_texts, carrier, int(config["carrier"]["block_size"]), "SPSR clean reference features")
+            reference_texts, carrier, int(config["carrier"]["block_size"]), "SPSR clean reference features", out,
+            source_order=reference_order)
         ref_features = ref_flat_features.reshape(len(eval_rows), reference_count, -1).mean(axis=1)
         _save_feature_matrix(ref_path, ref_features, refs_id)
     references_by_prompt = ref_features
@@ -561,7 +726,8 @@ def run_teacher(repo_root: str | Path, output: str | Path,
         if features is None:
             features, _, _ = _response_features_with_progress(extractor, tokenizer,
                 [str(row["response"]) for row in rows], carrier,
-                int(config["carrier"]["block_size"]), f"SPSR {name} text features")
+                int(config["carrier"]["block_size"]), f"SPSR {name} text features", out,
+                source_order=[str(row["prompt_id"]) for row in rows])
             _save_feature_matrix(path, features, identity)
         return features
 
@@ -611,7 +777,8 @@ def _save_student_training_population(out: Path, arm: str, rows: list[dict[str, 
 
 def _student_population(model, tokenizer, prompts: list[dict[str, Any]], out: Path,
                         name: str, seed: int, student_revision: str,
-                        adapter_path: str | None = None) -> list[dict[str, Any]]:
+                        adapter_path: str | None = None,
+                        inference_batch_size: int = 16) -> list[dict[str, Any]]:
     directory = out / "generation" / name
     identity = {"method": "SPSR_text_only_student_generation_v1", "population": name,
         "base_model": "meta-llama/Llama-3.2-3B-Instruct", "student_revision": student_revision,
@@ -620,31 +787,47 @@ def _student_population(model, tokenizer, prompts: list[dict[str, Any]], out: Pa
         "seed": int(seed), "sampling": {"temperature": 0.8, "top_p": 1.0, "max_new_tokens": 512}}
     cached = _load_population(directory, identity, prompts)
     if cached is not None:
-        _log_progress(f"SPSR {name}", detail="verified responses reused")
+        _log_progress(f"SPSR {name}", detail=f"verified responses reused; cached batches={(len(prompts) + 7) // 8}; new batches=0")
         return cached
-    from .inference import generate_student_response
+    from .inference import generate_student_responses_batch
     rows_by_id: dict[str, dict[str, Any]] = {}
     started = time.monotonic()
     batch_size = 8
     batch_count = (len(prompts) + batch_size - 1) // batch_size
+    cached_batches = 0
+    generated_tokens = 0
+    generation_seconds = 0.0
+    new_batches_started: float | None = None
     for start in range(0, len(prompts), batch_size):
+        _pause_if_deadline(name)
         number = start // batch_size
         batch = prompts[start:start + batch_size]
         expected_ids = [str(row["prompt_id"]) for row in batch]
         reused = _reusable_batch(directory, number, identity, expected_ids)
         if reused is None:
-            reused = []
-            for prompt in batch:
-                row = generate_student_response(model, tokenizer, prompt["prompt"],
-                    str(prompt["prompt_id"]), deterministic_seed(seed, prompt["prompt_id"]),
-                    max_tokens=512, temperature=0.8, top_p=1.0)
+            if new_batches_started is None:
+                new_batches_started = time.monotonic()
+            generation_started = time.monotonic()
+            reused = generate_student_responses_batch(model, tokenizer, batch, seed,
+                max_tokens=512, temperature=0.8, top_p=1.0,
+                inference_batch_size=inference_batch_size)
+            generation_seconds += time.monotonic() - generation_started
+            for row in reused:
                 row["arm"] = "sar" if name == "spsr_distilled_llama" else "clean"
-                reused.append(row)
-            _write_batch(directory, number, identity, reused)
+                generated_tokens += int(row.get("generated_token_count", 0))
+            _write_batch(directory, number, identity, reused, provenance={
+                "implementation": "spsr_batched_student_v1", "rng_protocol": "spsr-batch-rng-v1",
+                "inference_batch_size": int(inference_batch_size), "bitwise_identical_to_legacy": False})
+            _pause_after_batch_if_requested(name)
+        else:
+            cached_batches += 1
         rows_by_id.update({str(row["prompt_id"]): row for row in reused})
         _log_progress(f"SPSR {name}", number + 1, batch_count,
-            f"generated/reused {min(start + len(batch), len(prompts))}/{len(prompts)} prompts",
-            started_at=started)
+            f"generated/reused {min(start + len(batch), len(prompts))}/{len(prompts)} prompts; "
+            f"cached batches={cached_batches}, new batches={number + 1 - cached_batches}, "
+            f"new-token throughput={generated_tokens / max(generation_seconds, 1e-9):.1f} tok/s; "
+            f"peak GPU reserved={float(torch.cuda.max_memory_reserved()) / 1e9 if torch.cuda.is_available() else 0.0:.1f} GB",
+            started_at=new_batches_started, completed_before=cached_batches)
     rows = [rows_by_id[str(row["prompt_id"])] for row in prompts]
     return _finish_population(directory, rows, identity)
 
@@ -697,8 +880,12 @@ def _student_report(output: Path, result: dict[str, Any]) -> None:
 
 def run_student(repo_root: str | Path, output: str | Path,
                 config_path: str | Path | None = None) -> dict[str, Any]:
+    global _SPSR_STARTED_AT, _SPSR_NEW_BATCHES
+    _SPSR_STARTED_AT = time.monotonic()
+    _SPSR_NEW_BATCHES = 0
     root, out, config = Path(repo_root).resolve(), Path(output).resolve(), load_config(config_path)
     _guard_spsr_output(out)
+    _record_inference_provenance(out, "student", config)
     teacher_report_path = out / "teacher_evaluation.json"
     if not teacher_report_path.is_file():
         raise ValueError("SPSR_TEACHER_EVALUATION_REQUIRED: run bash spsr/run_teacher.sh first")
@@ -746,23 +933,28 @@ def run_student(repo_root: str | Path, output: str | Path,
     populations: dict[str, list[dict[str, Any]]] = {}
     model, tokenizer = load_student(student_profile["model_id"], student_revision)
     populations["original_llama"] = _student_population(model, tokenizer, evaluation, out,
-        "original_llama", student_seed, student_revision)
+        "original_llama", student_seed, student_revision,
+        inference_batch_size=int(config["sampling"].get("student_generation_microbatch", 16)))
     del model, tokenizer; gc.collect(); torch.cuda.empty_cache()
     for name, arm, sft in (("clean_distilled_llama", "clean", clean_sft),
                             ("spsr_distilled_llama", "sar", marked_sft)):
         model, tokenizer = load_student(student_profile["model_id"], student_revision,
             lora_adapter=sft["adapter_path"])
         populations[name] = _student_population(model, tokenizer, evaluation, out,
-            name, student_seed, student_revision, adapter_path=sft["adapter_path"])
+            name, student_seed, student_revision, adapter_path=sft["adapter_path"],
+            inference_batch_size=int(config["sampling"].get("student_generation_microbatch", 16)))
         del model, tokenizer; gc.collect(); torch.cuda.empty_cache()
 
     teacher_model, teacher_tokenizer, loaded_revision = load_teacher(config)
     if loaded_revision != calibration["teacher_revision"]:
         raise ValueError("SPSR_TEACHER_REVISION_MISMATCH_DURING_STUDENT_VERIFICATION")
     extractor = MiddleLayerFeatureExtractor(teacher_model, teacher_tokenizer,
-        layer_index=int(calibration["feature_layer"]), microbatch=int(config["sampling"]["microbatch"]))
+        layer_index=int(calibration["feature_layer"]),
+        microbatch=int(config["sampling"].get("feature_microbatch", 128)))
     reference_rows = read_jsonl(out / "generation" / "clean_references" / "responses.jsonl")
     reference_texts, reference_count = _load_reference_texts(reference_rows)
+    reference_order = [f"{row['prompt_id']}:{item.get('repeat_index', index)}"
+        for row in reference_rows for index, item in enumerate(row["references"])]
     reference_path = out / "features" / "clean_references.npz"
     reference_identity = {"population": "clean_qwen_references", "carrier_identity": calibration["identity"],
         "prompt_ids_sha256": _sha([str(row["prompt_id"]) for row in evaluation]),
@@ -770,7 +962,8 @@ def run_student(repo_root: str | Path, output: str | Path,
     reference_features = _load_feature_matrix(reference_path, reference_identity)
     if reference_features is None:
         flat, _, _ = _response_features_with_progress(extractor, teacher_tokenizer, reference_texts,
-            carrier, int(config["carrier"]["block_size"]), "SPSR clean reference features")
+            carrier, int(config["carrier"]["block_size"]), "SPSR clean reference features", out,
+            source_order=reference_order)
         reference_features = flat.reshape(len(evaluation), reference_count, -1).mean(axis=1)
         _save_feature_matrix(reference_path, reference_features, reference_identity)
 
@@ -784,7 +977,8 @@ def run_student(repo_root: str | Path, output: str | Path,
         if features is None:
             features, _, _ = _response_features_with_progress(extractor, teacher_tokenizer,
                 [str(row["response"]) for row in rows], carrier,
-                int(config["carrier"]["block_size"]), f"SPSR {name} text features")
+                int(config["carrier"]["block_size"]), f"SPSR {name} text features", out,
+                source_order=[str(row["prompt_id"]) for row in rows])
             _save_feature_matrix(path, features, identity)
         feature_populations[name] = features
     teacher_clean_rows = read_jsonl(out / "generation" / "clean_qwen" / "responses.jsonl")
@@ -798,7 +992,8 @@ def run_student(repo_root: str | Path, output: str | Path,
         if features is None:
             features, _, _ = _response_features_with_progress(extractor, teacher_tokenizer,
                 [str(row["response"]) for row in rows], carrier,
-                int(config["carrier"]["block_size"]), f"SPSR {name} text features")
+                int(config["carrier"]["block_size"]), f"SPSR {name} text features", out,
+                source_order=[str(row["prompt_id"]) for row in rows])
             _save_feature_matrix(path, features, identity)
         feature_populations[name] = features
 

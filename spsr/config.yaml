@@ -20,6 +20,10 @@ sampling:
   candidates_per_block: 8
   reference_responses_per_prompt: 4
   microbatch: 8
+  # Runtime inference and feature batches are independent of the 8-prompt receipts.
+  generation_microbatch: 32
+  student_generation_microbatch: 16
+  feature_microbatch: 128
 evaluation:
   query_budgets: [10, 20, 50, 100, 200, 500, 1000]
   teacher_gate_q: 1000
