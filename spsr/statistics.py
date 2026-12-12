@@ -111,15 +111,14 @@ def compare_populations(populations: dict[str, Any], references: Any, key: Any,
                 return []
             return [row["directional_score"] for row in results[name]["groups"] if row["Q"] == budget]
         teacher_auc = roc_auc(directions(marked_name), directions(clean_name))
-        student_auc = roc_auc(directions(marked_student_name),
-                              directions("original_llama") + directions(clean_student_name))
-        comparisons.append({"Q": int(budget), "teacher_marked_vs_clean_auc": teacher_auc,
-            "student_spsr_vs_original_and_clean_distilled_auc": student_auc,
-            "clean_qwen_empirical_fpr_at_1e_4": _detection_fraction(results, clean_name, budget),
+        student_scores = directions(marked_student_name)
+        comparisons.append({"Q": int(budget), "teacher_marked_vs_clean_teacher_auc": teacher_auc,
+            "student_spsr_vs_clean_teacher_auc": roc_auc(student_scores, directions(clean_name)),
+            "student_spsr_vs_original_llama_auc": roc_auc(student_scores, directions("original_llama")),
+            "student_spsr_vs_clean_distilled_llama_auc": roc_auc(student_scores, directions(clean_student_name)),
+            "clean_teacher_empirical_fpr_at_1e_4": _detection_fraction(results, clean_name, budget),
             "original_llama_empirical_fpr_at_1e_4": _detection_fraction(results, "original_llama", budget),
             "clean_distilled_llama_empirical_fpr_at_1e_4": _detection_fraction(results, clean_student_name, budget),
-            "student_negative_control_empirical_fpr_at_1e_4": _combined_detection_fraction(
-                results, ("original_llama", clean_student_name), budget),
             "marked_qwen_tpr_at_1e_4": _detection_fraction(results, marked_name, budget),
             "spsr_distilled_llama_tpr_at_1e_4": _detection_fraction(results, marked_student_name, budget)})
     return {"populations": results, "comparisons": comparisons}
@@ -129,10 +128,4 @@ def _detection_fraction(results: dict[str, Any], name: str, budget: int) -> floa
     if name not in results:
         return None
     rows = [row for row in results[name]["groups"] if row["Q"] == budget]
-    return float(np.mean([row["p_value"] <= 1e-4 for row in rows])) if rows else None
-
-
-def _combined_detection_fraction(results: dict[str, Any], names: tuple[str, ...], budget: int) -> float | None:
-    rows = [row for name in names if name in results
-            for row in results[name]["groups"] if row["Q"] == budget]
     return float(np.mean([row["p_value"] <= 1e-4 for row in rows])) if rows else None

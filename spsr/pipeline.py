@@ -684,14 +684,14 @@ def _teacher_report(output: Path, calibration: dict[str, Any],
         f"Candidate-selection beta: {calibration['beta']:.8g}; mean candidate KL target: {calibration['candidate_selection_kl_target_nats_per_block']}",
         f"Teacher peak allocated VRAM (GB): {result['runtime']['peak_vram_gb']:.3f}", "",
         "Wrong-key/null control: the reported p-values compare against the exact tail over all 2^32 Rademacher keys; SPSR uses one secret key and does not select a second control key.", "",
-        "| Q | Groups | Marked p | -log10(p) | Cosine | Bit accuracy | Marked TPR @1e-4 | Clean Qwen FPR @1e-4 | ROC-AUC |",
+        "| Q | Groups | Marked p | -log10(p) | Cosine | Bit accuracy | Marked TPR @1e-4 | Clean Teacher FPR @1e-4 | ROC-AUC vs Clean Teacher |",
         "|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for row in result["verification"]["comparisons"]:
         q = row["Q"]
         m = next(item for item in marked["groups"] if item["Q"] == q)
         csum = next(item for item in clean["summary"] if item["Q"] == q)
         msum = next(item for item in marked["summary"] if item["Q"] == q)
-        auc = row.get("teacher_marked_vs_clean_auc")
+        auc = row.get("teacher_marked_vs_clean_teacher_auc")
         lines.append(f"| {q} | {msum['independent_groups']} | {m['p_value']:.8g} | {m['minus_log10_p']:.5f} | {m['cosine']:.6g} | {m['bit_accuracy']:.4f} | {msum['detection_fraction_p_le_1e_4']:.4f} | {csum['detection_fraction_p_le_1e_4']:.4f} | {auc if auc is not None else 'n/a'} |")
     lines += ["", "## Generation utility and efficiency", "",
         f"Clean Qwen: `{json.dumps(result['utility']['clean_qwen'], ensure_ascii=False)}`", "",
@@ -701,7 +701,7 @@ def _teacher_report(output: Path, calibration: dict[str, Any],
     with (report_dir / "teacher_query_summary.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=("Q", "independent_groups", "p_value",
             "minus_log10_p", "cosine", "bit_accuracy", "marked_tpr_at_1e_4",
-            "clean_fixed_key_fpr_at_1e_4", "marked_vs_clean_auc"))
+            "clean_teacher_fixed_key_fpr_at_1e_4", "marked_vs_clean_teacher_auc"))
         writer.writeheader()
         for item in result["verification"]["comparisons"]:
             q = item["Q"]
@@ -712,8 +712,8 @@ def _teacher_report(output: Path, calibration: dict[str, Any],
                 "minus_log10_p": mark_group["minus_log10_p"] if mark_summary["independent_groups"] == 1 else "",
                 "cosine": mark_summary["cosine_mean"], "bit_accuracy": mark_summary["bit_accuracy_mean"],
                 "marked_tpr_at_1e_4": item["marked_qwen_tpr_at_1e_4"],
-                "clean_fixed_key_fpr_at_1e_4": item["clean_qwen_empirical_fpr_at_1e_4"],
-                "marked_vs_clean_auc": item["teacher_marked_vs_clean_auc"]})
+                "clean_teacher_fixed_key_fpr_at_1e_4": item["clean_teacher_empirical_fpr_at_1e_4"],
+                "marked_vs_clean_teacher_auc": item["teacher_marked_vs_clean_teacher_auc"]})
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -930,25 +930,33 @@ def _student_report(output: Path, result: dict[str, Any]) -> None:
     comparison_by_q = {int(row["Q"]): row for row in result["verification"]["comparisons"]}
     lines = ["# SPSR student transfer evaluation", "",
         "All student scores use generated response text retokenized by the frozen Qwen verifier. The random-key p-value is the exact one-sided Rademacher tail.", "",
-        "| Q | Population | p-value | directional | cosine | bit accuracy | AUC | TPR @1e-4 | FPR @1e-4 |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|"]
+        "Student ROC-AUC and empirical FPR are reported separately against Clean Teacher (the primary practical reference), Original Llama, and Clean Distilled Llama (experimental controls). These control populations are not needed to score a real-world response; unavailable controls produce null AUC/FPR metrics.", "",
+        "| Q | Population | p-value | directional | cosine | bit accuracy | Teacher AUC vs Clean Teacher | Student AUC vs Clean Teacher | Student AUC vs Original Llama | Student AUC vs Clean Distilled Llama | TPR @1e-4 | Clean Teacher FPR @1e-4 | Original Llama FPR @1e-4 | Clean Distilled Llama FPR @1e-4 |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for name, population in result["verification"]["populations"].items():
         for row in population["groups"]:
             comparison = comparison_by_q[int(row["Q"])]
-            auc = (comparison["student_spsr_vs_original_and_clean_distilled_auc"]
-                   if name == "spsr_distilled_llama" else
-                   comparison["teacher_marked_vs_clean_auc"] if name == "marked_qwen" else None)
+            teacher_auc = (comparison["teacher_marked_vs_clean_teacher_auc"]
+                           if name == "marked_qwen" else None)
+            student_aucs = [comparison.get(key) if name == "spsr_distilled_llama" else None
+                for key in ("student_spsr_vs_clean_teacher_auc", "student_spsr_vs_original_llama_auc",
+                            "student_spsr_vs_clean_distilled_llama_auc")]
             tpr = (comparison["spsr_distilled_llama_tpr_at_1e_4"] if name == "spsr_distilled_llama" else
                    comparison["marked_qwen_tpr_at_1e_4"] if name == "marked_qwen" else None)
             fpr_key = {"original_llama": "original_llama_empirical_fpr_at_1e_4",
                 "clean_distilled_llama": "clean_distilled_llama_empirical_fpr_at_1e_4",
-                "clean_qwen": "clean_qwen_empirical_fpr_at_1e_4"}.get(name)
-            fpr = (comparison.get("student_negative_control_empirical_fpr_at_1e_4")
-                   if name == "spsr_distilled_llama" else comparison.get(fpr_key) if fpr_key else None)
+                "clean_qwen": "clean_teacher_empirical_fpr_at_1e_4"}.get(name)
             format_metric = lambda value: "" if value is None else f"{value:.6g}"
-            lines.append(f"| {row['Q']} | {name} | {row['p_value']:.8g} | {row['directional_score']:.6g} | "
-                f"{row['cosine']:.6g} | {row['bit_accuracy']:.4f} | {format_metric(auc)} | "
-                f"{format_metric(tpr)} | {format_metric(fpr)} |")
+            lines.append("| " + " | ".join((str(row["Q"]), name, f"{row['p_value']:.8g}",
+                f"{row['directional_score']:.6g}", f"{row['cosine']:.6g}", f"{row['bit_accuracy']:.4f}",
+                format_metric(teacher_auc), *(format_metric(value) for value in student_aucs),
+                format_metric(tpr),
+                format_metric(comparison.get("clean_teacher_empirical_fpr_at_1e_4")
+                    if name == "spsr_distilled_llama" else comparison.get(fpr_key) if fpr_key else None),
+                format_metric(comparison.get("original_llama_empirical_fpr_at_1e_4")
+                    if name == "spsr_distilled_llama" else comparison.get(fpr_key) if fpr_key == "original_llama_empirical_fpr_at_1e_4" else None),
+                format_metric(comparison.get("clean_distilled_llama_empirical_fpr_at_1e_4")
+                    if name == "spsr_distilled_llama" else comparison.get(fpr_key) if fpr_key == "clean_distilled_llama_empirical_fpr_at_1e_4" else None))) + " |")
     lines.extend(["", "## Selected validation checkpoints", "",
         "| Student | Selected optimizer step | Validation CE | Total steps |",
         "|---|---:|---:|---:|"])
@@ -962,30 +970,43 @@ def _student_report(output: Path, result: dict[str, Any]) -> None:
     summary_path = report_dir / "student_query_summary.csv"
     with summary_path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=("population", "Q", "independent_groups",
-            "p_value", "minus_log10_p", "directional_score", "cosine", "bit_accuracy", "auc",
-            "tpr_at_1e_4", "fpr_at_1e_4", "detection_fraction_p_le_1e_4"))
+            "p_value", "minus_log10_p", "directional_score", "cosine", "bit_accuracy",
+            "teacher_auc_vs_clean_teacher", "student_auc_vs_clean_teacher",
+            "student_auc_vs_original_llama", "student_auc_vs_clean_distilled_llama",
+            "tpr_at_1e_4", "clean_teacher_fpr_at_1e_4", "original_llama_fpr_at_1e_4",
+            "clean_distilled_llama_fpr_at_1e_4", "detection_fraction_p_le_1e_4"))
         writer.writeheader()
         for name, population in result["verification"]["populations"].items():
             for summary in population["summary"]:
                 rows = [row for row in population["groups"] if row["Q"] == summary["Q"]]
                 comparison = comparison_by_q[int(summary["Q"])]
-                auc = (comparison["student_spsr_vs_original_and_clean_distilled_auc"]
-                    if name == "spsr_distilled_llama" else
-                    comparison["teacher_marked_vs_clean_auc"] if name == "marked_qwen" else None)
+                teacher_auc = (comparison.get("teacher_marked_vs_clean_teacher_auc")
+                    if name == "marked_qwen" else None)
+                student_aucs = {"student_auc_vs_clean_teacher": comparison.get("student_spsr_vs_clean_teacher_auc"),
+                    "student_auc_vs_original_llama": comparison.get("student_spsr_vs_original_llama_auc"),
+                    "student_auc_vs_clean_distilled_llama": comparison.get("student_spsr_vs_clean_distilled_llama_auc")}
+                if name != "spsr_distilled_llama":
+                    student_aucs = {key: None for key in student_aucs}
                 tpr = (comparison["spsr_distilled_llama_tpr_at_1e_4"] if name == "spsr_distilled_llama" else
                     comparison["marked_qwen_tpr_at_1e_4"] if name == "marked_qwen" else None)
                 fpr_key = {"original_llama": "original_llama_empirical_fpr_at_1e_4",
                     "clean_distilled_llama": "clean_distilled_llama_empirical_fpr_at_1e_4",
-                    "clean_qwen": "clean_qwen_empirical_fpr_at_1e_4"}.get(name)
+                    "clean_qwen": "clean_teacher_empirical_fpr_at_1e_4"}.get(name)
                 writer.writerow({"population": name, "Q": summary["Q"],
                     "independent_groups": summary["independent_groups"],
                     "p_value": rows[0]["p_value"] if len(rows) == 1 else "",
                     "minus_log10_p": rows[0]["minus_log10_p"] if len(rows) == 1 else "",
                     "directional_score": rows[0]["directional_score"] if len(rows) == 1 else summary["directional_score_mean"],
                     "cosine": summary["cosine_mean"], "bit_accuracy": summary["bit_accuracy_mean"],
-                    "auc": auc, "tpr_at_1e_4": tpr,
-                    "fpr_at_1e_4": (comparison.get("student_negative_control_empirical_fpr_at_1e_4")
-                        if name == "spsr_distilled_llama" else comparison.get(fpr_key) if fpr_key else None),
+                    "teacher_auc_vs_clean_teacher": teacher_auc,
+                    **student_aucs,
+                    "tpr_at_1e_4": tpr,
+                    "clean_teacher_fpr_at_1e_4": (comparison.get("clean_teacher_empirical_fpr_at_1e_4")
+                        if name == "spsr_distilled_llama" else comparison.get(fpr_key) if fpr_key == "clean_teacher_empirical_fpr_at_1e_4" else None),
+                    "original_llama_fpr_at_1e_4": (comparison.get("original_llama_empirical_fpr_at_1e_4")
+                        if name == "spsr_distilled_llama" else comparison.get(fpr_key) if fpr_key == "original_llama_empirical_fpr_at_1e_4" else None),
+                    "clean_distilled_llama_fpr_at_1e_4": (comparison.get("clean_distilled_llama_empirical_fpr_at_1e_4")
+                        if name == "spsr_distilled_llama" else comparison.get(fpr_key) if fpr_key == "clean_distilled_llama_empirical_fpr_at_1e_4" else None),
                     "detection_fraction_p_le_1e_4": summary["detection_fraction_p_le_1e_4"]})
     try:
         import matplotlib

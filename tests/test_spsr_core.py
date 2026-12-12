@@ -16,7 +16,7 @@ from spsr.inference import (_sample_candidates, _sample_candidates_batch, chat_p
 from spsr.statistics import aggregate_query_groups, compare_populations, exact_rademacher_tail
 from spsr.pipeline import (_generate_population, _response_features_with_progress,
                            _reusable_batch, _write_batch, SPSRCheckpointedPause,
-                           _copy_spsr_student_artifacts, load_config)
+                           _copy_spsr_student_artifacts, _student_report, load_config)
 
 
 class SPSRCoreTests(unittest.TestCase):
@@ -51,7 +51,7 @@ class SPSRCoreTests(unittest.TestCase):
             self.assertFalse((destination / "sft/clean/adapter/adapter_model.safetensors").exists())
             self.assertFalse((destination / "generation/clean_distilled_llama/responses.jsonl").exists())
 
-    def test_student_auc_uses_original_and_clean_student_negative_controls(self):
+    def test_student_auc_and_fpr_are_reported_separately_for_each_negative_population(self):
         key = np.array([1.0, -1.0]) / np.sqrt(2.0)
         negative = np.zeros((40, 2))
         marked_student = np.tile(key * 10.0, (40, 1))
@@ -63,7 +63,53 @@ class SPSRCoreTests(unittest.TestCase):
             "spsr_distilled_llama": marked_student,
         }, np.zeros_like(negative), key, budgets=(20,))
         row = comparison["comparisons"][0]
-        self.assertEqual(row["student_spsr_vs_original_and_clean_distilled_auc"], 1.0)
+        self.assertEqual(row["student_spsr_vs_clean_teacher_auc"], 0.0)
+        self.assertEqual(row["student_spsr_vs_original_llama_auc"], 1.0)
+        self.assertEqual(row["student_spsr_vs_clean_distilled_llama_auc"], 1.0)
+        self.assertIn("clean_teacher_empirical_fpr_at_1e_4", row)
+        self.assertIn("original_llama_empirical_fpr_at_1e_4", row)
+        self.assertIn("clean_distilled_llama_empirical_fpr_at_1e_4", row)
+        self.assertNotIn("student_negative_control_empirical_fpr_at_1e_4", row)
+
+    def test_student_auc_does_not_require_experimental_controls_to_be_present(self):
+        key = np.array([1.0, -1.0]) / np.sqrt(2.0)
+        values = np.tile(key, (40, 1))
+        comparison = compare_populations({
+            "clean_qwen": np.zeros_like(values),
+            "marked_qwen": values,
+            "spsr_distilled_llama": values,
+        }, np.zeros_like(values), key, budgets=(20,))
+        row = comparison["comparisons"][0]
+        self.assertIsNotNone(row["student_spsr_vs_clean_teacher_auc"])
+        self.assertIsNone(row["student_spsr_vs_original_llama_auc"])
+        self.assertIsNone(row["student_spsr_vs_clean_distilled_llama_auc"])
+
+    def test_student_report_labels_each_auc_and_fpr_negative_population(self):
+        comparison = {"Q": 20, "teacher_marked_vs_clean_teacher_auc": None,
+            "student_spsr_vs_clean_teacher_auc": 0.7,
+            "student_spsr_vs_original_llama_auc": 0.8,
+            "student_spsr_vs_clean_distilled_llama_auc": 0.9,
+            "spsr_distilled_llama_tpr_at_1e_4": 0.5,
+            "clean_teacher_empirical_fpr_at_1e_4": 0.1,
+            "original_llama_empirical_fpr_at_1e_4": 0.2,
+            "clean_distilled_llama_empirical_fpr_at_1e_4": 0.3}
+        result = {"verification": {"comparisons": [comparison], "populations": {
+            "spsr_distilled_llama": {"groups": [{"Q": 20, "p_value": 0.01,
+                "directional_score": 1.0, "cosine": 0.5, "bit_accuracy": 0.75,
+                "minus_log10_p": 2.0, "mean_shift": [0.5, 0.5]}],
+                "summary": [{"Q": 20, "independent_groups": 1, "cosine_mean": 0.5,
+                    "bit_accuracy_mean": 0.75, "detection_fraction_p_le_1e_4": 0.0,
+                    "directional_score_mean": 1.0}]}}}, "sft": {}}
+        with tempfile.TemporaryDirectory() as temp:
+            _student_report(Path(temp), result)
+            markdown = (Path(temp) / "report" / "student.md").read_text(encoding="utf-8")
+            csv_text = (Path(temp) / "report" / "student_query_summary.csv").read_text(encoding="utf-8")
+        self.assertIn("Student AUC vs Clean Teacher", markdown)
+        self.assertIn("Student AUC vs Original Llama", markdown)
+        self.assertIn("Student AUC vs Clean Distilled Llama", markdown)
+        self.assertIn("Clean Teacher FPR @1e-4", markdown)
+        self.assertIn("original_llama_fpr_at_1e_4", csv_text)
+        self.assertIn("clean_distilled_llama_fpr_at_1e_4", csv_text)
 
     def test_beta_zero_batch_stops_each_request_independently(self):
         class Tokenizer:
