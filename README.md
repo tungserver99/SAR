@@ -50,18 +50,18 @@ bash run_projected_sar.sh
 ```
 
 
-## Run SPSR rank-128 student distillation
+## Run Noise-Aware SPSR end to end
 
-SPSR implements Stable Principal Subspace Radioactivity in `spsr/`; it does not change SAR/P-SAR methods. The teacher pilot in `radioactive_sar_runs/spsr_pilot_001/` is already complete. The requested rank-128, three-epoch comparison is started with this one command:
+Noise-Aware SPSR is a separate experiment and leaves earlier SPSR runs untouched. From the SAR directory, run the complete Teacher → Student pipeline with:
 
 ```bash
-bash spsr/run_student.sh
+bash spsr/run_all.sh
 ```
 
-The launcher creates `radioactive_sar_runs/spsr_pilot_001_r128_e3/` and initializes it from the completed pilot. It reuses the frozen teacher responses, carrier, whitening matrix, key, beta, cohorts, teacher evaluation, clean references and features, plus Original Llama responses/features. It does not copy old rank-16 adapters or distilled-student outputs. The new output remains separate, so `spsr_pilot_001/` is preserved.
+The run writes to `radioactive_sar_runs/spsr_noise_aware_r128_e3/`. `run_spsr_all.pbs` provides the UTS PBS launcher for the same command. The default runtime budget is 23 hours, checkpoints are written at batch/step boundaries, and resubmitting the same script resumes verified work. Progress is printed to PBS stdout and appended to `logs/pipeline.log` inside the run directory.
 
-Both Clean and SPSR students train from the frozen Llama base with LoRA rank/alpha 128, dropout 0.05, learning rate `1e-4`, effective batch 8 and three epochs (750 optimizer steps each). Validation selects the saved adapter checkpoint. The frozen Qwen verifier, evaluation prompts, query budgets and `1e-4` detection threshold are unchanged. The report gives SPSR Student AUC and empirical FPR separately against Clean Teacher (the primary practical reference), Original Llama, and Clean Distilled Llama. The latter two are experimental controls; real-world response scoring does not require either control population.
+At startup the pipeline checks `spsr_pilot_001_r128_e3/` and `spsr_pilot_001/` and imports verified cohorts, paired calibration feature batches, clean Teacher populations, clean references, Original Llama results, and compatible rank-128 Clean Distilled artifacts when available. Source runs are read-only. A new Noise-Aware carrier, key, beta, all marked responses, and carrier-projected verifier features are computed in the new directory. If compatible clean artifacts are unavailable, only those missing populations are generated. The run requires one of the source SPSR artifact directories and the frozen input artifacts it contains; it does not import or require a KLRD-RS checkout at runtime.
 
-The student stage automatically resumes verified generation, feature and SFT checkpoints and saves before the default 23-hour runtime budget, leaving a 15-minute PBS margin. The existing `run_spsr_student.pbs` remains usable without edits. No benchmark run, environment-variable setup, data copying or checkpoint migration is required. SPSR CPU tests exercise logic without loading models or invoking the GPU.
+The default carrier is 32-dimensional Noise-Aware Stable PCA: paired prompt-conditioned and standalone features are centered within prefix, then solved as a regularized generalized eigenproblem in float64. The original Stable PCA implementation remains available for ablation. The teacher stays pinned to Qwen2.5-3B-Instruct revision `aa8e72537993ba99e69dfaafa59ed015b17504d1`; the student stays Llama-3.2-3B-Instruct at the frozen revision recorded by the source experiment. Existing carrier, sampling, SFT, cohort, and verifier settings are preserved. vLLM is attempted first for generation with optimized Transformers fallback; HF models remain responsible for feature extraction. The fallback reason and backend are recorded in provenance.
 
-The existing teacher-first launcher remains available for a separate teacher pilot; it is not part of this student run. Existing inference optimizations, batched generation, optimized beta-zero sampling, GPU feature pooling and automatic OOM fallback remain enabled. On a single L40, the pipeline uses the existing teacher/student inference microbatches and retries smaller batches after CUDA OOM.
+The Teacher detection gate is reported but does not prevent the student run when the artifacts and numerical validation are valid. The final reports include teacher and student fingerprint metrics, per-control AUC/FPR, operational p-value results, generation quality, and links to prior Stable PCA rank-128/e3 results when present. The exact random-Rademacher test and `1e-4` operational threshold are unchanged. SPSR CPU tests do not load models or run GPU inference.

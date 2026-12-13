@@ -18,11 +18,11 @@ import torch
 
 from sar_pipeline import (atomic_json, atomic_jsonl, read_jsonl, sha256_file,
                          stable_digest, _log_progress, run_sft, SFTCheckpointedPause)
-from .carrier import fit_stable_subspace
+from .carrier import fit_noise_aware_subspace, fit_stable_subspace
 from .data import prepare_spsr_cohorts
 from .feature_extractor import MiddleLayerFeatureExtractor
 from .generator import calibrate_beta
-from .inference import (SPSRDecoder, clean_natural_response, deterministic_seed,
+from .inference import (SPSRDecoder, build_vllm_backend, clean_natural_response, deterministic_seed,
                         generate_student_response, generate_student_responses_batch, load_student, load_teacher,
                         response_features)
 from .statistics import compare_populations
@@ -70,7 +70,9 @@ def _pause_after_batch_if_requested(stage: str) -> None:
             raise SPSRCheckpointedPause(f"{stage}; stopped after {requested} newly written batch(es)")
 
 
-def _record_inference_provenance(output: Path, stage: str, config: dict[str, Any]) -> None:
+def _record_inference_provenance(output: Path, stage: str, config: dict[str, Any],
+                                 backend: str | None = None,
+                                 fallback_reason: str | None = None) -> None:
     path = output / "provenance" / "spsr_inference.json"
     existing = {}
     if path.is_file():
@@ -84,6 +86,11 @@ def _record_inference_provenance(output: Path, stage: str, config: dict[str, Any
         "student_generation_microbatch": int(config["sampling"].get("student_generation_microbatch", 16)),
         "feature_microbatch": int(config["sampling"].get("feature_microbatch", 128)),
         "oom_fallback": "halve microbatch and retry the unfinished chunk",
+        "requested_backend": str(config["sampling"].get("backend", "transformers")),
+        "selected_backend": backend or "transformers_hf",
+        "fallback_reason": fallback_reason,
+        "vllm_gpu_memory_utilization": float(config["sampling"].get("vllm_gpu_memory_utilization", 0.45)),
+        "vllm_prefix_caching": True,
         "beta_zero_equivalence": "same clean sampling distribution; not bitwise identical to previous candidate selection"}
     atomic_json(path, existing)
 
@@ -172,6 +179,145 @@ def _copy_spsr_student_artifacts(source: Path, destination: Path) -> None:
         atomic_json(model_lock, {"model": value.get("model_id"), "revision": value.get("revision")})
 
 
+def _copy_tree_files(source: Path, destination: Path, imported: list[dict[str, Any]]) -> None:
+    if not source.is_dir():
+        return
+    for src in sorted(path for path in source.rglob("*") if path.is_file()):
+        dst = destination / src.relative_to(source)
+        if dst.is_file() and sha256_file(dst) == sha256_file(src):
+            continue
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        temp = dst.with_name(dst.name + ".import.tmp")
+        shutil.copy2(src, temp)
+        os.replace(temp, dst)
+        imported.append({"source": str(src), "destination": str(dst), "sha256": sha256_file(dst)})
+
+
+def _initialize_noise_aware_experiment(root: Path, output: Path,
+                                       config: dict[str, Any]) -> dict[str, Any]:
+    """Import verified, carrier-independent SPSR artifacts without mutating source runs."""
+    from sar_pipeline import load_verified_cohorts
+
+    sources = [root / "radioactive_sar_runs" / name for name in
+        ("spsr_pilot_001_r128_e3", "spsr_pilot_001")]
+    source = next((path for path in sources if (path / "cohorts" / "manifest.json").is_file()), None)
+    if source is None:
+        raise ValueError("SPSR_REUSE_SOURCE_NOT_FOUND: expected spsr_pilot_001[_r128_e3]")
+    train, validation, evaluation = load_verified_cohorts(source)
+    if (len(train), len(validation), len(evaluation)) != (2000, 200, 1000):
+        raise ValueError("SPSR_REUSE_SOURCE_COHORT_COUNTS_MISMATCH")
+    imported: list[dict[str, Any]] = []
+    source_cohorts = source / "cohorts"
+    for name in ("manifest.json", "train.jsonl", "train_validation.jsonl", "evaluation.jsonl",
+                 "spsr_calibration.jsonl", "spsr_calibration_manifest.json"):
+        src = source_cohorts / name
+        if not src.is_file():
+            raise ValueError(f"SPSR_REUSE_REQUIRED_COHORT_ARTIFACT_MISSING: {src}")
+        dst = output / "cohorts" / name
+        if not dst.is_file():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            imported.append({"source": str(src), "destination": str(dst), "sha256": sha256_file(dst)})
+        elif sha256_file(src) != sha256_file(dst):
+            raise ValueError(f"SPSR_IMPORTED_COHORT_CONFLICT: {dst}")
+    # Calibration paired feature batches are raw paired views. Their markers
+    # are checked again against the current calibration identity when loaded.
+    _copy_tree_files(source / "calibration" / "feature_batches",
+                     output / "calibration" / "feature_batches", imported)
+    # Carrier-independent raw verifier vectors are safe to reuse. Projected
+    # feature matrices are deliberately not copied.
+    _copy_tree_files(source / "features" / "raw_feature_batches",
+                     output / "features" / "raw_feature_batches", imported)
+
+    source_commit = json.loads((source / "provenance" / "student_model.json").read_text(encoding="utf-8")) if (source / "provenance" / "student_model.json").is_file() else None
+    if source_commit is None:
+        legacy_lock = source / "provenance" / "spsr_student_model.json"
+        if legacy_lock.is_file():
+            value = json.loads(legacy_lock.read_text(encoding="utf-8"))
+            source_commit = {"model": value.get("model_id"), "revision": value.get("revision")}
+    expected_student = config["student"]["model_id"]
+    if source_commit and source_commit.get("model") == expected_student and isinstance(source_commit.get("revision"), str) and len(source_commit["revision"]) == 40:
+        dst = output / "provenance" / "student_model.json"
+        atomic_json(dst, source_commit)
+        imported.append({"source": str(source / "provenance" / "student_model.json"),
+                         "destination": str(dst), "sha256": sha256_file(dst),
+                         "compatibility": "same frozen student model revision"})
+
+    # Import clean teacher populations only after validating complete receipts
+    # and exact cohort ordering. They are independent of carrier and beta.
+    population_specs = {
+        "clean": train + validation,
+        "clean_qwen": evaluation,
+        "clean_references": evaluation,
+        "original_llama": evaluation,
+        "clean_distilled_llama": evaluation,
+    }
+    for name, prompts in population_specs.items():
+        src_dir = source / "generation" / name
+        response_path, complete_path = src_dir / "responses.jsonl", src_dir / "complete.json"
+        if not response_path.is_file() or not complete_path.is_file():
+            continue
+        rows = read_jsonl(response_path)
+        receipt = json.loads(complete_path.read_text(encoding="utf-8"))
+        if (receipt.get("status") not in ("COMPLETE", "GENERATION_COMPLETE")
+                or receipt.get("responses_sha256") != sha256_file(response_path)
+                or [str(row.get("prompt_id")) for row in rows] != [str(row["prompt_id"]) for row in prompts]):
+            raise ValueError(f"SPSR_REUSE_POPULATION_INVALID: {name}")
+        if name in ("original_llama", "clean_distilled_llama"):
+            identity = receipt.get("identity", {})
+            if (source_commit is None or identity.get("student_revision") != source_commit.get("revision")
+                    or identity.get("base_model") != expected_student):
+                raise ValueError(f"SPSR_REUSE_STUDENT_REVISION_MISMATCH: {name}")
+        dst = output / "generation" / name
+        dst.mkdir(parents=True, exist_ok=True)
+        dst_response = dst / "responses.jsonl"
+        if dst_response.is_file() and sha256_file(dst_response) != sha256_file(response_path):
+            raise ValueError(f"SPSR_IMPORTED_POPULATION_CONFLICT: {name}")
+        if not dst_response.is_file():
+            shutil.copy2(response_path, dst_response)
+        imported.append({"source": str(response_path), "destination": str(dst_response),
+                         "sha256": sha256_file(dst_response), "compatibility": "verified prompt ID order and source receipt"})
+
+    # Clean rank-128/e3 distillation is reusable only when run_sft confirms its
+    # full training identity. Keep the old adapter untouched.
+    clean_sft = source / "sft" / "clean"
+    clean_sft_identity = None
+    try:
+        clean_sft_identity = json.loads((clean_sft / "complete.json").read_text(encoding="utf-8")).get("identity")
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        pass
+    clean_hparams = (clean_sft_identity or {}).get("training_hyperparameters", {})
+    clean_lora = (clean_sft_identity or {}).get("lora", {})
+    compatible_clean_sft = bool(clean_sft_identity
+        and clean_sft_identity.get("arm") == "clean"
+        and clean_sft_identity.get("base_model") == expected_student
+        and clean_lora.get("r") == int(config["sft"]["lora_rank"]) == 128
+        and clean_lora.get("alpha") == int(config["sft"]["lora_alpha"]) == 128
+        and clean_hparams.get("epochs") == int(config["sft"]["epochs"]) == 3
+        and clean_hparams.get("total_optimizer_steps") == int(config["sft"]["total_optimizer_steps"]) == 750)
+    if clean_sft.is_dir() and compatible_clean_sft:
+        _copy_tree_files(clean_sft, output / "sft" / "clean", imported)
+    baseline_dir = output / "provenance" / "stable_pca_r128_e3"
+    for filename in ("teacher_evaluation.json", "student_evaluation.json"):
+        src = source / filename
+        if src.is_file():
+            dst = baseline_dir / filename
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if not dst.exists():
+                shutil.copy2(src, dst)
+            imported.append({"source": str(src), "destination": str(dst),
+                             "sha256": sha256_file(dst), "compatibility": "read-only Stable PCA comparison baseline"})
+    provenance_path = output / "provenance" / "imports.json"
+    atomic_json(provenance_path, {"schema": "spsr.imports.v1", "source_directory": str(source),
+        "source_cohort_manifest_sha256": sha256_file(source_cohorts / "manifest.json"),
+        "imported_artifacts": imported,
+        "validation": {"cohorts": "PASS: 2000 train, 200 validation, 1000 evaluation",
+                       "source_files": "SHA256 recorded; generation receipts and prompt order checked",
+                       "source_modified": False}})
+    return {"source": source, "cohorts": {"train": train, "validation": validation,
+        "evaluation": evaluation}, "imports": imported}
+
+
 def _initialize_spsr_student_experiment(source: Path, destination: Path) -> None:
     if source.resolve() == destination.resolve():
         raise ValueError("SPSR_R128_SOURCE_AND_DESTINATION_MUST_DIFFER")
@@ -220,7 +366,7 @@ def _calibration_identity(prompts: list[dict[str, Any]], config: dict[str, Any],
     layers = getattr(getattr(model, "model", None), "layers", None)
     if layers is None:
         raise ValueError("SPSR_UNSUPPORTED_MODEL_LAYER_LAYOUT")
-    return {"method": "SPSR_stable_principal_subspace_v1",
+    return {"method": str(config["carrier"].get("algorithm", "stable_pca_v1")),
         "teacher_model": config["teacher"]["model_id"], "teacher_revision": teacher_revision,
         "tokenizer_chat_template_sha256": _sha(tokenizer.chat_template),
         "layer_index": len(layers) // 2, "layer_count": int(model.config.num_hidden_layers),
@@ -405,7 +551,8 @@ def _generate_population(decoder: SPSRDecoder, prompts: list[dict[str, Any]], di
 
 
 def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
-                       config: dict[str, Any], model, tokenizer, teacher_revision: str) -> tuple[dict[str, Any], np.ndarray, float, dict[str, Any]]:
+                       config: dict[str, Any], model, tokenizer, teacher_revision: str,
+                       generation_backend=None) -> tuple[dict[str, Any], np.ndarray, float, dict[str, Any]]:
     from .inference import chat_prompt_ids, _sample_candidates
     from .carrier import transform_features
 
@@ -419,11 +566,16 @@ def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
     batch_dir = calibration_dir / "feature_batches"
     batch_dir.mkdir(parents=True, exist_ok=True)
     identity = _calibration_identity(prompts, config, model, tokenizer, teacher_revision)
+    raw_identity = {key: value for key, value in identity.items() if key != "method"}
+    raw_identity["raw_feature_protocol"] = "paired_middle_layer_views_v1"
+    legacy_raw_identity = dict(identity, method="SPSR_stable_principal_subspace_v1")
+    reusable_raw_identity_hashes = {_sha(raw_identity), _sha(legacy_raw_identity)}
     arrays_a, arrays_b, arrays_valid, positions, candidate_rows = [], [], [], [], []
     group_batch_size = 8
     total_batches = (len(prompts) + group_batch_size - 1) // group_batch_size
     started = time.monotonic()
     for start in range(0, len(prompts), group_batch_size):
+        _pause_if_deadline("carrier calibration feature extraction")
         number = start // group_batch_size
         batch_prompts = prompts[start:start + group_batch_size]
         batch_ids = [str(row["prompt_id"]) for row in batch_prompts]
@@ -432,9 +584,9 @@ def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
         cached = False
         try:
             marker = json.loads(marker_path.read_text(encoding="utf-8"))
-            if marker.get("identity_sha256") != _sha(identity):
+            if marker.get("identity_sha256") not in reusable_raw_identity_hashes:
                 raise ValueError("SPSR_PARTIAL_CALIBRATION_IDENTITY_MISMATCH: use a new output directory")
-            if marker.get("identity_sha256") == _sha(identity) and marker.get("sha256") == sha256_file(feature_path) and marker.get("prompt_ids") == batch_ids:
+            if marker.get("identity_sha256") in reusable_raw_identity_hashes and marker.get("sha256") == sha256_file(feature_path) and marker.get("prompt_ids") == batch_ids:
                 with np.load(feature_path, allow_pickle=False) as saved:
                     arrays_a.append(saved["view_a"].copy()); arrays_b.append(saved["view_b"].copy())
                     arrays_valid.append(saved["valid"].copy()); positions.extend(saved["prefix_positions"].tolist())
@@ -456,7 +608,8 @@ def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
                 prefix = chat_prompt_ids(tokenizer, row["prompt"])
                 natural = clean_natural_response(model, tokenizer, prefix,
                     int(config["sampling"]["max_response_tokens"]),
-                    deterministic_seed(config["seeds"]["calibration_generation"], row["prompt_id"], "natural"))
+                    deterministic_seed(config["seeds"]["calibration_generation"], row["prompt_id"], "natural"),
+                    generation_backend=generation_backend)
                 _log_progress("SPSR carrier calibration", completed_prompts, len(prompts),
                     f"prompt {prompt_index + 1}: clean response done ({len(natural)} tokens); sampling {candidates_per_prefix} continuations",
                     started_at=started)
@@ -464,10 +617,17 @@ def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
                 requested = position_schedule[(start + local) % len(position_schedule)]
                 position = min(requested, len(natural))
                 candidate_prefix = prefix + natural[:position]
-                candidate_ids, _ = _sample_candidates(model, tokenizer, candidate_prefix,
-                    candidates_per_prefix, int(cfg["block_size"]),
-                    deterministic_seed(config["seeds"]["calibration_generation"], row["prompt_id"], "continuations"),
-                    return_logps=False)
+                candidate_seed = deterministic_seed(config["seeds"]["calibration_generation"],
+                    row["prompt_id"], "continuations")
+                if generation_backend is not None:
+                    candidate_ids = generation_backend.generate_token_ids(
+                        [candidate_prefix] * candidates_per_prefix,
+                        [deterministic_seed(candidate_seed, index) for index in range(candidates_per_prefix)],
+                        int(cfg["block_size"]), temperature=1.0, top_p=1.0)
+                else:
+                    candidate_ids, _ = _sample_candidates(model, tokenizer, candidate_prefix,
+                        candidates_per_prefix, int(cfg["block_size"]), candidate_seed,
+                        return_logps=False)
                 _log_progress("SPSR carrier calibration", completed_prompts, len(prompts),
                     f"prompt {prompt_index + 1}: continuations sampled; extracting paired hidden-state views",
                     started_at=started)
@@ -491,16 +651,22 @@ def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
                     candidate_ids=np.asarray(batch_candidate_ids, dtype=np.int32))
                 stream.flush(); os.fsync(stream.fileno())
             os.replace(temp_path, feature_path)
-            atomic_json(marker_path, {"identity_sha256": _sha(identity), "sha256": sha256_file(feature_path),
-                                      "prompt_ids": batch_ids})
+            atomic_json(marker_path, {"identity_sha256": _sha(raw_identity), "sha256": sha256_file(feature_path),
+                                      "prompt_ids": batch_ids,
+                                      "raw_feature_identity": raw_identity})
         _log_progress("SPSR calibration checkpoint", number + 1, total_batches,
             f"saved resumable feature batch; {min(start + len(batch_prompts), len(prompts))}/{len(prompts)} prompts",
             started_at=started)
+        _pause_if_deadline("carrier calibration feature extraction")
     all_a, all_b, all_valid = np.concatenate(arrays_a), np.concatenate(arrays_b), np.concatenate(arrays_valid)
-    _log_progress("SPSR Stable PCA", detail="CPU float64 cross-covariance eigendecomposition and whitening started")
-    carrier = fit_stable_subspace(all_a, all_b, all_valid,
+    method = str(cfg.get("algorithm", "noise_aware_stable_pca_v1"))
+    fit_carrier = fit_noise_aware_subspace if method == "noise_aware_stable_pca_v1" else fit_stable_subspace
+    if method not in ("noise_aware_stable_pca_v1", "stable_pca_v1"):
+        raise ValueError(f"SPSR_UNKNOWN_CARRIER_ALGORITHM: {method}")
+    _log_progress(f"SPSR {method}", detail="CPU float64 covariance eigendecomposition and whitening started")
+    carrier = fit_carrier(all_a, all_b, all_valid,
         dimension=dimension, epsilon=float(cfg["whitening_epsilon"]))
-    _log_progress("SPSR Stable PCA", detail="basis and whitening matrix computed; calibrating candidate-selection beta")
+    _log_progress(f"SPSR {method}", detail="basis and whitening matrix computed; calibrating candidate-selection beta")
     key_rng = np.random.default_rng(int(config["seeds"]["key"]))
     key = key_rng.choice(np.array([-1.0, 1.0]), size=dimension) / math.sqrt(dimension)
     z = transform_features(all_b.reshape(-1, hidden_dim), carrier).reshape(len(prompts), candidates_per_prefix, dimension)
@@ -509,13 +675,22 @@ def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
     beta, beta_trace = calibrate_beta(scores,
         target_kl=float(cfg["candidate_kl_nats_per_block"]))
     _log_progress("SPSR calibration", detail=f"carrier frozen; beta={beta:.6g}, candidate KL target={cfg['candidate_kl_nats_per_block']} nats/block")
-    manifest = {"schema": "spsr.calibration.v1", "identity": identity,
+    manifest = {"schema": "spsr.calibration.v2", "identity": identity,
+        "carrier_algorithm": method,
         "carrier_dimension": dimension, "feature_layer": layer_index,
         "hidden_dim": hidden_dim, "layer_count": layer_count,
         "calibration_prompt_count": len(prompts), "continuations_per_prefix": candidates_per_prefix,
         "block_size": int(cfg["block_size"]), "valid_paired_continuation_count": int(all_valid.sum()),
         "prefix_response_positions": positions, "mean_clean_standalone_feature": carrier["feature_mean"].tolist(),
         "stable_eigenvalues": carrier["stable_eigenvalues"].tolist(),
+        "generalized_eigenvalues": carrier.get("generalized_eigenvalues", carrier["stable_eigenvalues"]).tolist(),
+        "noise_covariance_statistics": ({
+            "trace": carrier["noise_covariance_trace"],
+            "shrinkage": carrier["noise_shrinkage"],
+            "regularization": carrier["noise_regularization"],
+            "min_eigenvalue_regularized": carrier["noise_covariance_min_eigenvalue"],
+            "max_eigenvalue_regularized": carrier["noise_covariance_max_eigenvalue"]}
+            if method == "noise_aware_stable_pca_v1" else None),
         "projected_covariance_eigenvalues": carrier["projected_covariance_eigenvalues"].tolist(),
         "whitening_epsilon": carrier["epsilon"], "whitening_error_fro": carrier["whitening_error_fro"],
         "candidate_selection_kl_target_nats_per_block": float(cfg["candidate_kl_nats_per_block"]),
@@ -530,17 +705,54 @@ def _calibrate_carrier(root: Path, output: Path, prompts: list[dict[str, Any]],
     return carrier, key, beta, manifest
 
 
-def _teacher_population(model, tokenizer, decoder: SPSRDecoder, prompts: list[dict[str, Any]],
-                        output: Path, name: str, beta: float, seed: int, carrier_manifest: dict[str, Any],
-                        repeats: int = 1, arm: str | None = None) -> list[dict[str, Any]]:
-    identity = {"method": "SPSR_finite_candidate_resampling_v1", "population": name,
+def _teacher_population_identity(decoder: SPSRDecoder, prompts: list[dict[str, Any]],
+                                 name: str, beta: float, seed: int,
+                                 carrier_manifest: dict[str, Any], repeats: int = 1) -> dict[str, Any]:
+    identity = {"method": "SPSR_finite_candidate_resampling_v2", "population": name,
         "teacher_revision": carrier_manifest["teacher_revision"],
-        "carrier_identity": carrier_manifest["identity"], "beta": float(beta),
         "prompt_ids_sha256": _sha([str(row["prompt_id"]) for row in prompts]),
         "prompt_text_sha256": _sha([{ "prompt_id": str(row["prompt_id"]), "prompt": row["prompt"]} for row in prompts]),
         "seed": int(seed), "repeats": repeats, "sampling": {"temperature": 1.0, "top_p": 1.0,
             "candidates_per_block": 8, "block_size": decoder.block_size,
             "max_response_tokens": decoder.max_response_tokens}}
+    if float(beta) != 0.0:
+        identity.update({"carrier_identity": carrier_manifest["identity"],
+            "carrier_sha256": carrier_manifest.get("carrier_sha256"),
+            "key_sha256": carrier_manifest.get("private_key_sha256"), "beta": float(beta)})
+    return identity
+
+
+def _reuse_imported_population(output: Path, name: str, prompts: list[dict[str, Any]],
+                               identity: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """Promote an imported, receipt-verified population to the new run identity."""
+    imports_path = output / "provenance" / "imports.json"
+    response_path = output / "generation" / name / "responses.jsonl"
+    if not imports_path.is_file() or not response_path.is_file():
+        return None
+    try:
+        imports = json.loads(imports_path.read_text(encoding="utf-8"))
+        record = next(item for item in imports.get("imported_artifacts", [])
+                      if Path(item.get("destination", "")).resolve() == response_path.resolve())
+        if record.get("sha256") != sha256_file(response_path):
+            return None
+        rows = read_jsonl(response_path)
+        if [str(row.get("prompt_id")) for row in rows] != [str(row["prompt_id"]) for row in prompts]:
+            return None
+        _finish_population(response_path.parent, rows, identity)
+        return rows
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, json.JSONDecodeError):
+        return None
+
+
+def _teacher_population(model, tokenizer, decoder: SPSRDecoder, prompts: list[dict[str, Any]],
+                        output: Path, name: str, beta: float, seed: int, carrier_manifest: dict[str, Any],
+                        repeats: int = 1, arm: str | None = None) -> list[dict[str, Any]]:
+    identity = _teacher_population_identity(decoder, prompts, name, beta, seed, carrier_manifest, repeats)
+    if float(beta) == 0.0:
+        imported = _reuse_imported_population(output, name, prompts, identity)
+        if imported is not None:
+            _log_progress(f"SPSR {name}", detail="verified carrier-independent responses imported; no generation needed")
+            return imported
     return _generate_population(decoder, prompts, output / "generation" / name,
         identity, seed, beta, repeats=repeats, arm=arm)
 
@@ -550,7 +762,8 @@ def _response_features_with_progress(extractor: MiddleLayerFeatureExtractor, tok
                                     block_size: int, label: str, output: Path | None = None,
                                     source_order: list[str] | None = None
                                     ) -> tuple[np.ndarray, list[bool], list[int]]:
-    from .inference import response_features
+    from .inference import raw_response_block_features
+    from .carrier import transform_features
     feature_batches, empty_rows, token_counts = [], [], []
     batch_size = 32
     total = (len(responses) + batch_size - 1) // batch_size
@@ -558,18 +771,24 @@ def _response_features_with_progress(extractor: MiddleLayerFeatureExtractor, tok
     feature_identity = None
     if output is not None:
         safe_name = "".join(ch if ch.isalnum() else "_" for ch in label.lower()).strip("_")
-        checkpoint_dir = output / "features" / "feature_batches" / safe_name
+        checkpoint_dir = output / "features" / "raw_feature_batches" / safe_name
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        carrier_hash = hashlib.sha256(b"".join(np.ascontiguousarray(carrier[key]).tobytes()
-            for key in ("basis", "whitening", "feature_mean"))).hexdigest()
+        tokenizer_identity = {"class": type(tokenizer).__name__,
+            "vocab_size": getattr(tokenizer, "vocab_size", None),
+            "special_ids": list(getattr(tokenizer, "all_special_ids", ())),
+            "chat_template_sha256": _sha(getattr(tokenizer, "chat_template", None))}
+        model_config = getattr(getattr(extractor, "model", None), "config", None)
         feature_identity = {"response_text_sha256": _sha(responses),
             "response_order_sha256": _sha(source_order if source_order is not None
                 else [{"index": i, "text": text} for i, text in enumerate(responses)]),
-            "carrier_identity_sha256": carrier_hash, "block_size": int(block_size),
-            "feature_layer": int(extractor.layer_index)}
+            "block_size": int(block_size), "feature_layer": int(extractor.layer_index),
+            "teacher_revision": getattr(model_config, "_commit_hash", None),
+            "tokenizer_identity": tokenizer_identity,
+            "raw_feature_protocol": "standalone_middle_layer_block_vectors_v1"}
     cached_batches = 0
     new_batches_started: float | None = None
     for number, start in enumerate(range(0, len(responses), batch_size)):
+        _pause_if_deadline(label)
         _pause_if_deadline(label)
         batch_path = checkpoint_dir / f"batch_{number:05d}.npz" if checkpoint_dir else None
         marker_path = batch_path.with_suffix(".json") if batch_path else None
@@ -580,40 +799,75 @@ def _response_features_with_progress(extractor: MiddleLayerFeatureExtractor, tok
                 if (marker.get("identity_sha256") == _sha(feature_identity)
                         and marker.get("sha256") == sha256_file(batch_path)):
                     with np.load(batch_path, allow_pickle=False) as saved:
-                        feats, empty, counts = saved["features"].copy(), saved["empty"].astype(bool).tolist(), saved["counts"].astype(int).tolist()
+                        raw, valid = saved["raw_features"].copy(), saved["valid"].astype(bool)
+                        offsets = saved["offsets"].astype(np.int64)
+                        empty, counts = saved["empty"].astype(bool).tolist(), saved["counts"].astype(int).tolist()
                     cached = True
             except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
                 cached = False
         if not cached:
             if new_batches_started is None:
                 new_batches_started = time.monotonic()
-            feats, empty, counts = response_features(extractor, tokenizer,
-                responses[start:start + batch_size], carrier, block_size)
+            raw, valid, offsets, empty, counts = raw_response_block_features(extractor, tokenizer,
+                responses[start:start + batch_size], block_size)
             if batch_path is not None and marker_path is not None:
-                _save_npz(batch_path, features=feats, empty=np.asarray(empty, dtype=np.bool_),
-                          counts=np.asarray(counts, dtype=np.int64))
+                _save_npz(batch_path, raw_features=raw, valid=np.asarray(valid, dtype=np.bool_),
+                    offsets=offsets, empty=np.asarray(empty, dtype=np.bool_),
+                    counts=np.asarray(counts, dtype=np.int64))
                 atomic_json(marker_path, {"identity_sha256": _sha(feature_identity),
-                    "sha256": sha256_file(batch_path)})
+                    "sha256": sha256_file(batch_path), "identity": feature_identity})
         else:
             cached_batches += 1
+        projected = None
+        try:
+            device = next(extractor.model.parameters()).device
+        except (AttributeError, StopIteration):
+            device = torch.device("cpu")
+        if device.type == "cuda":
+            with torch.inference_mode():
+                raw_tensor = torch.as_tensor(raw, dtype=torch.float32, device=device)
+                mean_tensor = torch.as_tensor(carrier["feature_mean"], dtype=torch.float32, device=device)
+                basis_tensor = torch.as_tensor(carrier["basis"], dtype=torch.float32, device=device)
+                whitening_tensor = torch.as_tensor(carrier["whitening"], dtype=torch.float32, device=device)
+                projected = (((raw_tensor - mean_tensor) @ basis_tensor) @ whitening_tensor.T).cpu().numpy().astype(np.float64)
+        if projected is None:
+            projected = transform_features(raw.astype(np.float64), carrier)
+        projected[~valid] = 0.0
+        feats = np.zeros((len(empty), carrier["basis"].shape[1]), dtype=np.float64)
+        for row in range(len(empty)):
+            left, right = int(offsets[row]), int(offsets[row + 1])
+            if right > left:
+                feats[row] = projected[left:right].mean(axis=0)
         feature_batches.append(feats); empty_rows.extend(empty); token_counts.extend(counts)
         _log_progress(label, number + 1, total,
             f"scored {min(start + batch_size, len(responses))}/{len(responses)} texts; "
             f"{'cached' if cached else 'new'} feature batch; cached batches={cached_batches}, "
             f"new batches={number + 1 - cached_batches}",
             started_at=None if cached else new_batches_started, completed_before=cached_batches)
-    return np.concatenate(feature_batches), empty_rows, token_counts
+        _pause_if_deadline(label)
+    if feature_batches:
+        return np.concatenate(feature_batches), empty_rows, token_counts
+    return np.zeros((0, carrier["basis"].shape[1]), dtype=np.float64), empty_rows, token_counts
 
 
-def _quality_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _quality_summary(rows: list[dict[str, Any]], tokenizer=None) -> dict[str, Any]:
     def avg(name: str) -> float | None:
         values = [float(row[name]) for row in rows if row.get(name) is not None]
         return float(np.mean(values)) if values else None
+    repeat_rates = []
+    if tokenizer is not None:
+        for row in rows:
+            tokens = tokenizer.encode(str(row.get("response", "")), add_special_tokens=False)
+            trigrams = [tuple(tokens[index:index + 3]) for index in range(max(0, len(tokens) - 2))]
+            repeat_rates.append(1.0 - len(set(trigrams)) / len(trigrams) if trigrams else 0.0)
     return {"responses": len(rows), "mean_visible_tokens": avg("visible_token_count"),
         "median_visible_tokens": float(np.median([row.get("visible_token_count", 0) for row in rows])) if rows else 0.0,
         "mean_teacher_clean_perplexity": avg("teacher_clean_perplexity"),
         "eos_terminated": sum(bool(row.get("eos_terminated")) for row in rows),
+        "eos_terminated_fraction": float(np.mean([bool(row.get("eos_terminated")) for row in rows])) if rows else 0.0,
         "truncated": sum(bool(row.get("truncated")) for row in rows),
+        "truncated_fraction": float(np.mean([bool(row.get("truncated")) for row in rows])) if rows else 0.0,
+        "repeated_trigram_fraction_mean": float(np.mean(repeat_rates)) if repeat_rates else None,
         "roundtrip_mismatches": sum(not bool(row.get("roundtrip_equal", True)) for row in rows),
         "generation_seconds": float(sum(float(row.get("elapsed_seconds", 0.0)) for row in rows)),
         "output_tokens_per_second": (sum(int(row.get("visible_token_count", 0)) for row in rows) /
@@ -628,6 +882,77 @@ def _text_verifier_stats(tokenizer, rows: list[dict[str, Any]]) -> dict[str, Any
         "mean_text_tokens": float(np.mean(counts)) if counts else 0.0,
         "total_text_tokens": int(sum(counts)), "block_size": 32,
         "mean_nonempty_blocks": float(np.mean([math.ceil(count / 32) for count in counts])) if counts else 0.0}
+
+
+def _teacher_forced_response_ce(model, tokenizer, prompts: list[dict[str, Any]],
+                                rows: list[dict[str, Any]], output: Path,
+                                teacher_revision: str, name: str) -> dict[str, Any]:
+    """Cache response-only CE using the same chat-template mask as SFT encoding."""
+    from sar_pipeline import _sft_tokenized_example
+
+    by_id = {str(row["prompt_id"]): row for row in prompts}
+    joined = []
+    for response in rows:
+        prompt = response.get("prompt") or by_id.get(str(response["prompt_id"]), {}).get("prompt")
+        if not prompt:
+            raise ValueError(f"SPSR_TEACHER_CE_PROMPT_MISSING: {response.get('prompt_id')}")
+        joined.append({"prompt_id": str(response["prompt_id"]), "prompt": str(prompt),
+                       "response": str(response["response"])})
+    identity = {"protocol": "response_only_sft_mask_teacher_forced_ce_v1",
+        "teacher_revision": teacher_revision, "rows_sha256": _sha(joined),
+        "tokenizer_chat_template_sha256": _sha(tokenizer.chat_template)}
+    directory = output / "scores" / "teacher_forced_ce"
+    path = directory / f"{name}.json"
+    cached: dict[str, dict[str, Any]] = {}
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        if saved.get("identity") == identity:
+            cached = {str(row["prompt_id"]): row for row in saved.get("rows", [])}
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        pass
+    device = next(model.parameters()).device
+    started = time.monotonic()
+    pending = []
+    for index, row in enumerate(joined, 1):
+        prompt_id = row["prompt_id"]
+        if prompt_id not in cached:
+            encoded = _sft_tokenized_example(tokenizer, row, max_length=4096)
+            ids = torch.tensor(encoded["input_ids"], dtype=torch.long, device=device)[None, :]
+            labels = torch.tensor(encoded["labels"], dtype=torch.long, device=device)[None, :]
+            positions = torch.nonzero(labels[0, 1:] != -100, as_tuple=False).flatten()
+            if not positions.numel():
+                raise ValueError(f"SPSR_TEACHER_CE_EMPTY_RESPONSE_MASK: {prompt_id}")
+            logits = model(input_ids=ids, attention_mask=torch.ones_like(ids),
+                           use_cache=False).logits
+            selected_logits = logits[0, positions, :].float()
+            targets = labels[0, positions + 1]
+            token_losses = torch.nn.functional.cross_entropy(selected_logits, targets,
+                reduction="none")
+            cached[prompt_id] = {"prompt_id": prompt_id,
+                "response_token_count": int(targets.numel()),
+                "mean_response_ce": float(token_losses.mean().item()),
+                "response_ce_sum": float(token_losses.sum().item())}
+            del logits, selected_logits, token_losses, ids, labels
+            pending.append(prompt_id)
+        if len(pending) >= 8 or index == len(joined):
+            directory.mkdir(parents=True, exist_ok=True)
+            atomic_json(path, {"identity": identity, "rows": [cached[str(row["prompt_id"])] for row in joined
+                if str(row["prompt_id"]) in cached], "completed": len(cached)})
+            pending.clear()
+            _log_progress(f"SPSR {name} teacher-forced CE", index, len(joined),
+                f"scored response-only tokens; cache={len(cached)}, GPU reserved="
+                f"{float(torch.cuda.max_memory_reserved()) / 1e9 if torch.cuda.is_available() else 0.0:.1f} GB",
+                started_at=started)
+            _pause_if_deadline(f"{name} teacher-forced CE")
+    count = sum(item["response_token_count"] for item in cached.values())
+    loss_sum = sum(item["response_ce_sum"] for item in cached.values())
+    mean_ce = loss_sum / max(count, 1)
+    return {"responses": len(joined), "eligible_response_tokens": count,
+        "mean_response_token_ce": mean_ce,
+        "perplexity": float(math.exp(min(mean_ce, 80.0))),
+        "scoring_protocol": identity["protocol"], "teacher_revision": teacher_revision,
+        "elapsed_seconds": time.monotonic() - started,
+        "scored_tokens_per_second": count / max(time.monotonic() - started, 1e-9)}
 
 
 def _load_reference_texts(rows: list[dict[str, Any]]) -> tuple[list[str], int]:
@@ -684,24 +1009,30 @@ def _teacher_report(output: Path, calibration: dict[str, Any],
         f"Candidate-selection beta: {calibration['beta']:.8g}; mean candidate KL target: {calibration['candidate_selection_kl_target_nats_per_block']}",
         f"Teacher peak allocated VRAM (GB): {result['runtime']['peak_vram_gb']:.3f}", "",
         "Wrong-key/null control: the reported p-values compare against the exact tail over all 2^32 Rademacher keys; SPSR uses one secret key and does not select a second control key.", "",
-        "| Q | Groups | Marked p | -log10(p) | Cosine | Bit accuracy | Marked TPR @1e-4 | Clean Teacher FPR @1e-4 | ROC-AUC vs Clean Teacher |",
-        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        "| Q | Groups | Marked p | -log10(p) | Cosine | Bit accuracy | Marked TPR @1e-4 | Clean Teacher FPR @1e-4 | Marked TPR @1% FPR* | ROC-AUC vs Clean Teacher |",
+        "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for row in result["verification"]["comparisons"]:
         q = row["Q"]
         m = next(item for item in marked["groups"] if item["Q"] == q)
         csum = next(item for item in clean["summary"] if item["Q"] == q)
         msum = next(item for item in marked["summary"] if item["Q"] == q)
         auc = row.get("teacher_marked_vs_clean_teacher_auc")
-        lines.append(f"| {q} | {msum['independent_groups']} | {m['p_value']:.8g} | {m['minus_log10_p']:.5f} | {m['cosine']:.6g} | {m['bit_accuracy']:.4f} | {msum['detection_fraction_p_le_1e_4']:.4f} | {csum['detection_fraction_p_le_1e_4']:.4f} | {auc if auc is not None else 'n/a'} |")
+        tpr_one_pct = row.get("teacher_marked_tpr_at_1pct_fpr")
+        lines.append(f"| {q} | {msum['independent_groups']} | {m['p_value']:.8g} | {m['minus_log10_p']:.5f} | {m['cosine']:.6g} | {m['bit_accuracy']:.4f} | {msum['detection_fraction_p_le_1e_4']:.4f} | {csum['detection_fraction_p_le_1e_4']:.4f} | {tpr_one_pct if tpr_one_pct is not None else 'n/a'} | {auc if auc is not None else 'n/a'} |")
     lines += ["", "## Generation utility and efficiency", "",
         f"Clean Qwen: `{json.dumps(result['utility']['clean_qwen'], ensure_ascii=False)}`", "",
         f"Marked Qwen: `{json.dumps(result['utility']['marked_qwen'], ensure_ascii=False)}`", "",
-        "## Decision", "", result["teacher_gate"]["interpretation"], ""]
+        "## Response-only teacher-forced cross-entropy", "",
+        "Both populations use the same frozen Teacher, chat template and response-only mask.", "",
+        "```json", json.dumps(result.get("teacher_forced_response_ce", {}), ensure_ascii=False, indent=2), "```", "",
+        "*TPR@1% FPR uses a directional-score threshold calibrated on one half of independent clean query groups and evaluated on the other half. It is a descriptive empirical metric; the exact p-value detector and 1e-4 threshold are unchanged. `n/a` means too few groups.",
+        "", "## Decision", "", result["teacher_gate"]["interpretation"], ""]
     (report_dir / "teacher.md").write_text("\n".join(lines), encoding="utf-8")
     with (report_dir / "teacher_query_summary.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=("Q", "independent_groups", "p_value",
             "minus_log10_p", "cosine", "bit_accuracy", "marked_tpr_at_1e_4",
-            "clean_teacher_fixed_key_fpr_at_1e_4", "marked_vs_clean_teacher_auc"))
+            "clean_teacher_fixed_key_fpr_at_1e_4", "marked_tpr_at_1pct_fpr_calibrated_on_disjoint_groups",
+            "clean_teacher_heldout_fpr_at_calibrated_1pct", "marked_vs_clean_teacher_auc"))
         writer.writeheader()
         for item in result["verification"]["comparisons"]:
             q = item["Q"]
@@ -713,6 +1044,8 @@ def _teacher_report(output: Path, calibration: dict[str, Any],
                 "cosine": mark_summary["cosine_mean"], "bit_accuracy": mark_summary["bit_accuracy_mean"],
                 "marked_tpr_at_1e_4": item["marked_qwen_tpr_at_1e_4"],
                 "clean_teacher_fixed_key_fpr_at_1e_4": item["clean_teacher_empirical_fpr_at_1e_4"],
+                "marked_tpr_at_1pct_fpr_calibrated_on_disjoint_groups": item["teacher_marked_tpr_at_1pct_fpr"],
+                "clean_teacher_heldout_fpr_at_calibrated_1pct": item["teacher_clean_teacher_heldout_fpr_at_calibrated_1pct"],
                 "marked_vs_clean_teacher_auc": item["teacher_marked_vs_clean_teacher_auc"]})
     try:
         import matplotlib
@@ -734,18 +1067,37 @@ def _teacher_report(output: Path, calibration: dict[str, Any],
 def run_teacher(repo_root: str | Path, output: str | Path,
                 config_path: str | Path | None = None,
                 train_prompts_path: str | Path | None = None,
-                eval_prompts_path: str | Path | None = None) -> dict[str, Any]:
+                eval_prompts_path: str | Path | None = None,
+                _manage_runtime: bool = True) -> dict[str, Any]:
     global _SPSR_STARTED_AT, _SPSR_NEW_BATCHES
-    _SPSR_STARTED_AT = time.monotonic()
-    _SPSR_NEW_BATCHES = 0
+    if _manage_runtime or _SPSR_STARTED_AT is None:
+        _SPSR_STARTED_AT = time.monotonic()
+        _SPSR_NEW_BATCHES = 0
     root, out, config = Path(repo_root).resolve(), Path(output).resolve(), load_config(config_path)
+    os.environ.setdefault("SPSR_MAX_RUNTIME_HOURS", str(config["sampling"].get("runtime_budget_hours", 23)))
     _guard_spsr_output(out)
     _record_inference_provenance(out, "teacher", config)
+    if not (out / "cohorts" / "manifest.json").is_file():
+        imported = _initialize_noise_aware_experiment(root, out, config)
+        _log_progress("SPSR imports", detail=f"reused frozen cohorts and compatible artifacts from {imported['source']}")
     cohorts = prepare_spsr_cohorts(root, out, train_prompts_path, eval_prompts_path,
         calibration_count=int(config["carrier"]["calibration_prompts"]))
     _log_progress("SPSR teacher", detail="cohorts ready; loading pinned Qwen teacher and tokenizer")
     model, tokenizer, teacher_revision = load_teacher(config)
     _log_progress("SPSR teacher", detail=f"teacher loaded at revision {teacher_revision}; preparing calibration")
+    generation_backend = None
+    fallback_reason = None
+    if str(config["sampling"].get("backend", "transformers")).lower() == "vllm":
+        generation_backend, fallback_reason = build_vllm_backend(config["teacher"]["model_id"],
+            teacher_revision, float(config["sampling"].get("vllm_gpu_memory_utilization", 0.45)),
+            int(config["sampling"].get("vllm_max_model_len", 8192)))
+        if generation_backend is None:
+            _log_progress("SPSR vLLM", detail=f"initialization failed; using optimized Transformers backend: {fallback_reason}")
+        else:
+            _log_progress("SPSR vLLM", detail="teacher generation backend ready; prefix caching enabled, BF16")
+    _record_inference_provenance(out, "teacher", config,
+        backend="vllm" if generation_backend is not None else "transformers_hf",
+        fallback_reason=fallback_reason)
     calibration_paths = [out / "calibration" / name for name in
         ("manifest.json", "carrier.npz", "key_private.npy")]
     present = [path.is_file() for path in calibration_paths]
@@ -759,14 +1111,15 @@ def run_teacher(repo_root: str | Path, output: str | Path,
             raise ValueError("SPSR_CALIBRATION_IDENTITY_MISMATCH: preserve this run and choose a new output directory")
     else:
         carrier, key, beta, calibration = _calibrate_carrier(root, out, cohorts["spsr_calibration"],
-            config, model, tokenizer, teacher_revision)
+            config, model, tokenizer, teacher_revision, generation_backend=generation_backend)
     extractor = MiddleLayerFeatureExtractor(model, tokenizer, layer_index=int(calibration["feature_layer"]),
         microbatch=int(config["sampling"].get("feature_microbatch", 128)))
     decoder = SPSRDecoder(model, tokenizer, carrier, key, beta,
         block_size=int(config["carrier"]["block_size"]),
         max_response_tokens=int(config["sampling"]["max_response_tokens"]),
         microbatch=int(config["sampling"].get("feature_microbatch", 128)),
-        inference_batch_size=int(config["sampling"].get("generation_microbatch", 32)))
+        inference_batch_size=int(config["sampling"].get("generation_microbatch", 32)),
+        generation_backend=generation_backend)
     train_rows = cohorts["train"] + cohorts["validation"]
     eval_rows = cohorts["evaluation"]
     dataset_seed = int(config["seeds"]["teacher_generation"])
@@ -825,7 +1178,11 @@ def run_teacher(repo_root: str | Path, output: str | Path,
     marked_q1000 = next(row for row in verification["populations"]["marked_qwen"]["groups"] if row["Q"] == 1000)
     gate_pass = marked_q1000["p_value"] <= float(config["evaluation"]["teacher_gate_p_max"])
     gate_pass = bool(gate_pass and marked_q1000["directional_score"] > 0)
-    utility_clean, utility_marked = _quality_summary(clean_eval), _quality_summary(marked_eval)
+    utility_clean, utility_marked = _quality_summary(clean_eval, tokenizer), _quality_summary(marked_eval, tokenizer)
+    teacher_ce = {"clean_qwen": _teacher_forced_response_ce(model, tokenizer, eval_rows,
+            clean_eval, out, teacher_revision, "clean_qwen"),
+        "marked_qwen": _teacher_forced_response_ce(model, tokenizer, eval_rows,
+            marked_eval, out, teacher_revision, "marked_qwen")}
     elapsed = time.monotonic() - start_all
     peak_vram = float(torch.cuda.max_memory_reserved()) / 1e9 if torch.cuda.is_available() else 0.0
     result = {"schema": "spsr.teacher_evaluation.v1", "status": "TEACHER_EVALUATED",
@@ -833,6 +1190,7 @@ def run_teacher(repo_root: str | Path, output: str | Path,
         "training_data": {"clean_responses": len(clean_train), "spsr_responses": len(marked_train),
             "split_counts": {key: len(value) for key, value in cohorts.items() if key in ("train", "validation", "evaluation", "spsr_calibration")}},
         "verification": verification, "utility": {"clean_qwen": utility_clean, "marked_qwen": utility_marked},
+        "teacher_forced_response_ce": teacher_ce,
         "text_verifier_input_stats": {"clean_qwen": _text_verifier_stats(tokenizer, clean_eval),
             "marked_qwen": _text_verifier_stats(tokenizer, marked_eval),
             "clean_references": _text_verifier_stats(tokenizer,
@@ -842,8 +1200,8 @@ def run_teacher(repo_root: str | Path, output: str | Path,
         "teacher_gate": {"passed": gate_pass, "Q": int(config["evaluation"]["teacher_gate_q"]),
             "p_value_max": float(config["evaluation"]["teacher_gate_p_max"]),
             "observed_p_value": marked_q1000["p_value"],
-            "interpretation": ("Teacher signal is directionally detected at Q=1000; student transfer may now be tested."
-                if gate_pass else "Teacher gate failed: SPSR did not reach the predeclared Q=1000 p-value and positive-direction criterion; do not start student training.")}}
+            "interpretation": ("Teacher signal passed the predeclared Q=1000 gate."
+                if gate_pass else "Teacher gate did not pass the predeclared Q=1000 criterion; the end-to-end run records this and continues student evaluation.")}}
     _teacher_report(out, calibration, result)
     atomic_json(out / "teacher_evaluation.json", result)
     del decoder, extractor, model
@@ -873,7 +1231,8 @@ def _student_population_identity(prompts: list[dict[str, Any]], name: str, seed:
 def _student_population(model, tokenizer, prompts: list[dict[str, Any]], out: Path,
                         name: str, seed: int, student_revision: str,
                         adapter_path: str | None = None,
-                        inference_batch_size: int = 16) -> list[dict[str, Any]]:
+                        inference_batch_size: int = 16,
+                        generation_backend=None) -> list[dict[str, Any]]:
     directory = out / "generation" / name
     identity = _student_population_identity(prompts, name, seed, student_revision, adapter_path)
     cached = _load_population(directory, identity, prompts)
@@ -901,13 +1260,15 @@ def _student_population(model, tokenizer, prompts: list[dict[str, Any]], out: Pa
             generation_started = time.monotonic()
             reused = generate_student_responses_batch(model, tokenizer, batch, seed,
                 max_tokens=512, temperature=0.8, top_p=1.0,
-                inference_batch_size=inference_batch_size)
+                inference_batch_size=inference_batch_size, generation_backend=generation_backend)
             generation_seconds += time.monotonic() - generation_started
             for row in reused:
                 row["arm"] = "sar" if name == "spsr_distilled_llama" else "clean"
                 generated_tokens += int(row.get("generated_token_count", 0))
             _write_batch(directory, number, identity, reused, provenance={
-                "implementation": "spsr_batched_student_v1", "rng_protocol": "spsr-batch-rng-v1",
+                "implementation": "spsr_batched_student_v1",
+                "generation_backend": "vllm" if generation_backend is not None else "transformers_hf",
+                "rng_protocol": "spsr-batch-rng-v1",
                 "inference_batch_size": int(inference_batch_size), "bitwise_identical_to_legacy": False})
             _pause_after_batch_if_requested(name)
         else:
@@ -931,8 +1292,8 @@ def _student_report(output: Path, result: dict[str, Any]) -> None:
     lines = ["# SPSR student transfer evaluation", "",
         "All student scores use generated response text retokenized by the frozen Qwen verifier. The random-key p-value is the exact one-sided Rademacher tail.", "",
         "Student ROC-AUC and empirical FPR are reported separately against Clean Teacher (the primary practical reference), Original Llama, and Clean Distilled Llama (experimental controls). These control populations are not needed to score a real-world response; unavailable controls produce null AUC/FPR metrics.", "",
-        "| Q | Population | p-value | directional | cosine | bit accuracy | Teacher AUC vs Clean Teacher | Student AUC vs Clean Teacher | Student AUC vs Original Llama | Student AUC vs Clean Distilled Llama | TPR @1e-4 | Clean Teacher FPR @1e-4 | Original Llama FPR @1e-4 | Clean Distilled Llama FPR @1e-4 |",
-        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        "| Q | Population | p-value | directional | cosine | bit accuracy | Teacher AUC vs Clean Teacher | Student AUC vs Clean Teacher | Student AUC vs Original Llama | Student AUC vs Clean Distilled Llama | TPR @1e-4 | TPR @1% FPR vs Clean Teacher* | Clean Teacher FPR @1e-4 | Original Llama FPR @1e-4 | Clean Distilled Llama FPR @1e-4 |",
+        "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for name, population in result["verification"]["populations"].items():
         for row in population["groups"]:
             comparison = comparison_by_q[int(row["Q"])]
@@ -943,6 +1304,9 @@ def _student_report(output: Path, result: dict[str, Any]) -> None:
                             "student_spsr_vs_clean_distilled_llama_auc")]
             tpr = (comparison["spsr_distilled_llama_tpr_at_1e_4"] if name == "spsr_distilled_llama" else
                    comparison["marked_qwen_tpr_at_1e_4"] if name == "marked_qwen" else None)
+            tpr_one_pct = (comparison.get("student_tpr_at_1pct_fpr_vs_clean_teacher")
+                if name == "spsr_distilled_llama" else comparison.get("teacher_marked_tpr_at_1pct_fpr")
+                if name == "marked_qwen" else None)
             fpr_key = {"original_llama": "original_llama_empirical_fpr_at_1e_4",
                 "clean_distilled_llama": "clean_distilled_llama_empirical_fpr_at_1e_4",
                 "clean_qwen": "clean_teacher_empirical_fpr_at_1e_4"}.get(name)
@@ -950,14 +1314,15 @@ def _student_report(output: Path, result: dict[str, Any]) -> None:
             lines.append("| " + " | ".join((str(row["Q"]), name, f"{row['p_value']:.8g}",
                 f"{row['directional_score']:.6g}", f"{row['cosine']:.6g}", f"{row['bit_accuracy']:.4f}",
                 format_metric(teacher_auc), *(format_metric(value) for value in student_aucs),
-                format_metric(tpr),
+                format_metric(tpr), format_metric(tpr_one_pct),
                 format_metric(comparison.get("clean_teacher_empirical_fpr_at_1e_4")
                     if name == "spsr_distilled_llama" else comparison.get(fpr_key) if fpr_key else None),
                 format_metric(comparison.get("original_llama_empirical_fpr_at_1e_4")
                     if name == "spsr_distilled_llama" else comparison.get(fpr_key) if fpr_key == "original_llama_empirical_fpr_at_1e_4" else None),
                 format_metric(comparison.get("clean_distilled_llama_empirical_fpr_at_1e_4")
                     if name == "spsr_distilled_llama" else comparison.get(fpr_key) if fpr_key == "clean_distilled_llama_empirical_fpr_at_1e_4" else None))) + " |")
-    lines.extend(["", "## Selected validation checkpoints", "",
+    lines.extend(["", "*TPR@1% FPR uses disjoint query groups for threshold calibration and evaluation; this descriptive metric does not change the exact p-value detector or its 1e-4 threshold.*", "",
+        "## Selected validation checkpoints", "",
         "| Student | Selected optimizer step | Validation CE | Total steps |",
         "|---|---:|---:|---:|"])
     for arm, metrics in result["sft"].items():
@@ -965,6 +1330,9 @@ def _student_report(output: Path, result: dict[str, Any]) -> None:
             f"{metrics.get('mean_validation_CE', float('nan')):.6g} | {metrics.get('optimizer_steps', '')} |")
     lines.extend(["", "## Comparison", "", "```json",
         json.dumps(result["verification"]["comparisons"], ensure_ascii=False, indent=2), "```", "",
+        "## Previous Stable PCA rank-128/e3 comparison", "",
+        "```json", json.dumps(result.get("previous_stable_pca_r128_e3", {"status": "not available"}),
+                              ensure_ascii=False, indent=2), "```", "",
         "## SFT", "", "```json", json.dumps(result["sft"], ensure_ascii=False, indent=2), "```", ""])
     (report_dir / "student.md").write_text("\n".join(lines), encoding="utf-8")
     summary_path = report_dir / "student_query_summary.csv"
@@ -973,7 +1341,7 @@ def _student_report(output: Path, result: dict[str, Any]) -> None:
             "p_value", "minus_log10_p", "directional_score", "cosine", "bit_accuracy",
             "teacher_auc_vs_clean_teacher", "student_auc_vs_clean_teacher",
             "student_auc_vs_original_llama", "student_auc_vs_clean_distilled_llama",
-            "tpr_at_1e_4", "clean_teacher_fpr_at_1e_4", "original_llama_fpr_at_1e_4",
+            "tpr_at_1e_4", "tpr_at_1pct_fpr_vs_clean_teacher", "clean_teacher_fpr_at_1e_4", "original_llama_fpr_at_1e_4",
             "clean_distilled_llama_fpr_at_1e_4", "detection_fraction_p_le_1e_4"))
         writer.writeheader()
         for name, population in result["verification"]["populations"].items():
@@ -989,6 +1357,9 @@ def _student_report(output: Path, result: dict[str, Any]) -> None:
                     student_aucs = {key: None for key in student_aucs}
                 tpr = (comparison["spsr_distilled_llama_tpr_at_1e_4"] if name == "spsr_distilled_llama" else
                     comparison["marked_qwen_tpr_at_1e_4"] if name == "marked_qwen" else None)
+                tpr_one_pct = (comparison.get("student_tpr_at_1pct_fpr_vs_clean_teacher")
+                    if name == "spsr_distilled_llama" else comparison.get("teacher_marked_tpr_at_1pct_fpr")
+                    if name == "marked_qwen" else None)
                 fpr_key = {"original_llama": "original_llama_empirical_fpr_at_1e_4",
                     "clean_distilled_llama": "clean_distilled_llama_empirical_fpr_at_1e_4",
                     "clean_qwen": "clean_teacher_empirical_fpr_at_1e_4"}.get(name)
@@ -1001,6 +1372,7 @@ def _student_report(output: Path, result: dict[str, Any]) -> None:
                     "teacher_auc_vs_clean_teacher": teacher_auc,
                     **student_aucs,
                     "tpr_at_1e_4": tpr,
+                    "tpr_at_1pct_fpr_vs_clean_teacher": tpr_one_pct,
                     "clean_teacher_fpr_at_1e_4": (comparison.get("clean_teacher_empirical_fpr_at_1e_4")
                         if name == "spsr_distilled_llama" else comparison.get(fpr_key) if fpr_key == "clean_teacher_empirical_fpr_at_1e_4" else None),
                     "original_llama_fpr_at_1e_4": (comparison.get("original_llama_empirical_fpr_at_1e_4")
@@ -1026,11 +1398,15 @@ def _student_report(output: Path, result: dict[str, Any]) -> None:
 
 
 def run_student(repo_root: str | Path, output: str | Path,
-                config_path: str | Path | None = None) -> dict[str, Any]:
+                config_path: str | Path | None = None,
+                allow_failed_teacher_gate: bool = False,
+                _manage_runtime: bool = True) -> dict[str, Any]:
     global _SPSR_STARTED_AT, _SPSR_NEW_BATCHES
-    _SPSR_STARTED_AT = time.monotonic()
-    _SPSR_NEW_BATCHES = 0
+    if _manage_runtime or _SPSR_STARTED_AT is None:
+        _SPSR_STARTED_AT = time.monotonic()
+        _SPSR_NEW_BATCHES = 0
     root, out, config = Path(repo_root).resolve(), Path(output).resolve(), load_config(config_path)
+    os.environ.setdefault("SPSR_MAX_RUNTIME_HOURS", str(config["sampling"].get("runtime_budget_hours", 23)))
     _guard_spsr_output(out)
     _record_inference_provenance(out, "student", config)
     teacher_report_path = out / "teacher_evaluation.json"
@@ -1039,8 +1415,10 @@ def run_student(repo_root: str | Path, output: str | Path,
         _log_progress("SPSR student", detail=f"initializing {out.name} from completed teacher artifacts in {source}")
         _initialize_spsr_student_experiment(source, out)
     teacher_result = json.loads(teacher_report_path.read_text(encoding="utf-8"))
-    if not teacher_result.get("teacher_gate", {}).get("passed"):
+    if not teacher_result.get("teacher_gate", {}).get("passed") and not allow_failed_teacher_gate:
         raise ValueError("SPSR_TEACHER_GATE_FAILED: student SFT and evaluation are not started")
+    if not teacher_result.get("teacher_gate", {}).get("passed"):
+        _log_progress("SPSR teacher gate", detail="not passed; continuing student run as configured by run_all")
     carrier, key, _, calibration = _load_carrier(out)
     if teacher_result.get("calibration", {}).get("identity") != calibration.get("identity"):
         raise ValueError("SPSR_TEACHER_EVALUATION_CALIBRATION_MISMATCH: rerun teacher stage in its own output directory")
@@ -1085,7 +1463,7 @@ def run_student(repo_root: str | Path, output: str | Path,
     student_profile = {"model_id": config["student"]["model_id"], "revision": student_revision}
     atomic_json(out / "provenance" / "spsr_student_model.json", student_profile)
 
-    from .inference import load_student
+    from .inference import build_vllm_backend, load_student
     student_seed = int(config["seeds"]["student_generation"])
     populations: dict[str, list[dict[str, Any]]] = {}
     generation_specs = [
@@ -1097,16 +1475,43 @@ def run_student(repo_root: str | Path, output: str | Path,
         population_identity = _student_population_identity(evaluation, name, student_seed,
             student_revision, adapter_path)
         cached = _load_population(out / "generation" / name, population_identity, evaluation)
+        if cached is None:
+            cached = _reuse_imported_population(out, name, evaluation, population_identity)
         if cached is not None:
             populations[name] = cached
             _log_progress(f"SPSR {name}", detail="verified responses reused; no student model load needed")
             continue
-        model, tokenizer = load_student(student_profile["model_id"], student_revision,
-            lora_adapter=adapter_path)
+        model = None
+        generation_backend = None
+        fallback_reason = None
+        if str(config["sampling"].get("backend", "transformers")).lower() == "vllm":
+            from transformers import AutoTokenizer
+            tokenizer = AutoTokenizer.from_pretrained(student_profile["model_id"],
+                revision=student_revision, trust_remote_code=False)
+            tokenizer.padding_side = "left"
+            if tokenizer.pad_token_id is None:
+                tokenizer.pad_token = tokenizer.eos_token
+            generation_backend, fallback_reason = build_vllm_backend(student_profile["model_id"],
+                student_revision, float(config["sampling"].get("vllm_gpu_memory_utilization", 0.45)),
+                int(config["sampling"].get("vllm_max_model_len", 8192)), lora_adapter=adapter_path)
+        else:
+            tokenizer = None
+        if generation_backend is None:
+            if fallback_reason:
+                _log_progress(f"SPSR {name} vLLM", detail=f"initialization failed; falling back to Transformers: {fallback_reason}")
+            model, tokenizer = load_student(student_profile["model_id"], student_revision,
+                lora_adapter=adapter_path)
+        else:
+            _log_progress(f"SPSR {name} vLLM", detail="generation backend ready; using frozen base revision and optional LoRA")
+        _record_inference_provenance(out, name,
+            dict(config, sampling=dict(config["sampling"], backend=config["sampling"].get("backend", "vllm"))),
+            backend="vllm" if generation_backend is not None else "transformers_hf",
+            fallback_reason=fallback_reason)
         populations[name] = _student_population(model, tokenizer, evaluation, out,
             name, student_seed, student_revision, adapter_path=adapter_path,
-            inference_batch_size=int(config["sampling"].get("student_generation_microbatch", 16)))
-        del model, tokenizer; gc.collect(); torch.cuda.empty_cache()
+            inference_batch_size=int(config["sampling"].get("student_generation_microbatch", 16)),
+            generation_backend=generation_backend)
+        del generation_backend, model, tokenizer; gc.collect(); torch.cuda.empty_cache()
 
     teacher_model, teacher_tokenizer, loaded_revision = load_teacher(config)
     if loaded_revision != calibration["teacher_revision"]:
@@ -1163,7 +1568,7 @@ def run_student(repo_root: str | Path, output: str | Path,
     verification = compare_populations(feature_populations, reference_features, key,
         budgets=tuple(map(int, config["evaluation"]["query_budgets"])),
         seed=int(config["seeds"]["student_generation"]))
-    token_counts = {name: _quality_summary(rows) for name, rows in populations.items()}
+    token_counts = {name: _quality_summary(rows, teacher_tokenizer) for name, rows in populations.items()}
     text_stats = {name: _text_verifier_stats(teacher_tokenizer, rows)
                   for name, rows in populations.items()}
     text_stats["clean_qwen"] = _text_verifier_stats(teacher_tokenizer, teacher_clean_rows)
@@ -1178,8 +1583,48 @@ def run_student(repo_root: str | Path, output: str | Path,
         "evaluation_counts": {"prompts": len(evaluation), "clean_references_per_prompt": reference_count},
         "verification": verification, "generation_quality": token_counts,
         "text_verifier_input_stats": text_stats}
+    baseline_path = out / "provenance" / "stable_pca_r128_e3" / "student_evaluation.json"
+    if baseline_path.is_file():
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        new_q1000 = next((item for item in verification["comparisons"] if item.get("Q") == 1000), None)
+        old_q1000 = next((item for item in baseline.get("verification", {}).get("comparisons", [])
+                          if item.get("Q") == 1000), None)
+        result["previous_stable_pca_r128_e3"] = {"source": str(baseline_path),
+            "source_sha256": sha256_file(baseline_path),
+            "new_Q1000": new_q1000, "stable_pca_Q1000": old_q1000,
+            "note": "same report fields; source experiment was copied read-only"}
     _student_report(out, result)
     atomic_json(out / "student_evaluation.json", result)
     del extractor, teacher_model, teacher_tokenizer
     gc.collect(); torch.cuda.empty_cache()
+    return result
+
+
+def run_all(repo_root: str | Path, output: str | Path,
+            config_path: str | Path | None = None) -> dict[str, Any]:
+    """Run Noise-Aware SPSR teacher then student under one shared runtime budget."""
+    global _SPSR_STARTED_AT, _SPSR_NEW_BATCHES
+    _SPSR_STARTED_AT = time.monotonic()
+    _SPSR_NEW_BATCHES = 0
+    out = Path(output).resolve()
+    (out / "logs").mkdir(parents=True, exist_ok=True)
+    _log_progress("SPSR all", detail=f"resumable end-to-end run in {out}")
+    teacher = run_teacher(repo_root, out, config_path=config_path, _manage_runtime=False)
+    # A valid but weak teacher result is part of the study. The end-to-end mode
+    # still completes the student experiment and reports the gate outcome.
+    student = run_student(repo_root, out, config_path=config_path,
+        allow_failed_teacher_gate=True, _manage_runtime=False)
+    q1000_teacher = next((item for item in teacher.get("verification", {}).get("comparisons", [])
+                          if item.get("Q") == 1000), {})
+    q1000_student = next((item for item in student.get("verification", {}).get("comparisons", [])
+                          if item.get("Q") == 1000), {})
+    result = {"schema": "spsr.noise_aware_run.v1", "status": "COMPLETE",
+        "output": str(out), "teacher_gate_passed": bool(teacher.get("teacher_gate", {}).get("passed")),
+        "teacher_evaluation": str(out / "teacher_evaluation.json"),
+        "student_evaluation": str(out / "student_evaluation.json"),
+        "Q1000": {"teacher_marked_p_value": teacher.get("teacher_gate", {}).get("observed_p_value"),
+                  "student_spsr_vs_clean_teacher_auc": q1000_student.get("student_spsr_vs_clean_teacher_auc"),
+                  "student_tpr_at_1e_4": q1000_student.get("spsr_distilled_llama_tpr_at_1e_4")}}
+    atomic_json(out / "run_all.json", result)
+    _log_progress("SPSR all", detail="Teacher and Student stages completed")
     return result

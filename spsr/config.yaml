@@ -5,6 +5,7 @@ student:
   model_id: meta-llama/Llama-3.2-3B-Instruct
   revision: null
 carrier:
+  algorithm: noise_aware_stable_pca_v1
   dimension: 32
   feature_layer: middle
   calibration_prompts: 512
@@ -20,10 +21,14 @@ sampling:
   candidates_per_block: 8
   reference_responses_per_prompt: 4
   microbatch: 8
-  # Runtime inference and feature batches are independent of the 8-prompt receipts.
+  checkpoint_batch_size: 8
   generation_microbatch: 32
   student_generation_microbatch: 16
   feature_microbatch: 128
+  backend: vllm
+  vllm_gpu_memory_utilization: 0.45
+  vllm_max_model_len: 8192
+  runtime_budget_hours: 23
 evaluation:
   query_budgets: [10, 20, 50, 100, 200, 500, 1000]
   teacher_gate_q: 1000

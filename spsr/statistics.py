@@ -112,6 +112,9 @@ def compare_populations(populations: dict[str, Any], references: Any, key: Any,
             return [row["directional_score"] for row in results[name]["groups"] if row["Q"] == budget]
         teacher_auc = roc_auc(directions(marked_name), directions(clean_name))
         student_scores = directions(marked_student_name)
+        teacher_tpr = _heldout_tpr_at_fpr(results, marked_name, clean_name, budget, target_fpr=0.01)
+        student_roc = {control: _heldout_tpr_at_fpr(results, marked_student_name, control,
+            budget, target_fpr=0.01) for control in (clean_name, "original_llama", clean_student_name)}
         comparisons.append({"Q": int(budget), "teacher_marked_vs_clean_teacher_auc": teacher_auc,
             "student_spsr_vs_clean_teacher_auc": roc_auc(student_scores, directions(clean_name)),
             "student_spsr_vs_original_llama_auc": roc_auc(student_scores, directions("original_llama")),
@@ -120,8 +123,35 @@ def compare_populations(populations: dict[str, Any], references: Any, key: Any,
             "original_llama_empirical_fpr_at_1e_4": _detection_fraction(results, "original_llama", budget),
             "clean_distilled_llama_empirical_fpr_at_1e_4": _detection_fraction(results, clean_student_name, budget),
             "marked_qwen_tpr_at_1e_4": _detection_fraction(results, marked_name, budget),
-            "spsr_distilled_llama_tpr_at_1e_4": _detection_fraction(results, marked_student_name, budget)})
+            "spsr_distilled_llama_tpr_at_1e_4": _detection_fraction(results, marked_student_name, budget),
+            "teacher_marked_tpr_at_1pct_fpr": teacher_tpr["tpr"],
+            "teacher_clean_teacher_heldout_fpr_at_calibrated_1pct": teacher_tpr["observed_fpr"],
+            "student_tpr_at_1pct_fpr_vs_clean_teacher": student_roc[clean_name]["tpr"],
+            "student_clean_teacher_heldout_fpr_at_calibrated_1pct": student_roc[clean_name]["observed_fpr"],
+            "student_tpr_at_1pct_fpr_vs_original_llama": student_roc["original_llama"]["tpr"],
+            "student_original_llama_heldout_fpr_at_calibrated_1pct": student_roc["original_llama"]["observed_fpr"],
+            "student_tpr_at_1pct_fpr_vs_clean_distilled_llama": student_roc[clean_student_name]["tpr"],
+            "student_clean_distilled_llama_heldout_fpr_at_calibrated_1pct": student_roc[clean_student_name]["observed_fpr"]})
     return {"populations": results, "comparisons": comparisons}
+
+
+def _heldout_tpr_at_fpr(results: dict[str, Any], positive_name: str, negative_name: str,
+                        budget: int, target_fpr: float) -> dict[str, float | None]:
+    """Use disjoint query groups: half calibrates a directional-score threshold, half evaluates it."""
+    if positive_name not in results or negative_name not in results:
+        return {"tpr": None, "observed_fpr": None}
+    positive = [row["directional_score"] for row in results[positive_name]["groups"] if row["Q"] == budget]
+    negative = [row["directional_score"] for row in results[negative_name]["groups"] if row["Q"] == budget]
+    count = min(len(positive), len(negative))
+    split = count // 2
+    if split < 2 or count - split < 1:
+        return {"tpr": None, "observed_fpr": None}
+    calibration = np.asarray(negative[:split], dtype=np.float64)
+    threshold = float(np.quantile(calibration, 1.0 - target_fpr, method="higher"))
+    positive_eval = np.asarray(positive[split:count], dtype=np.float64)
+    negative_eval = np.asarray(negative[split:count], dtype=np.float64)
+    return {"tpr": float(np.mean(positive_eval > threshold)),
+            "observed_fpr": float(np.mean(negative_eval > threshold))}
 
 
 def _detection_fraction(results: dict[str, Any], name: str, budget: int) -> float | None:

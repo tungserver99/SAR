@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import sys
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -73,6 +72,56 @@ def load_student(model_id: str, revision: str, lora_adapter: str | None = None):
         model = PeftModel.from_pretrained(model, lora_adapter, is_trainable=False).eval()
     model.requires_grad_(False)
     return model, tokenizer
+
+
+class VLLMGenerationBackend:
+    """Token-ID generation adapter; feature extraction remains in Transformers."""
+
+    def __init__(self, llm, sampling_params_cls, lora_request=None):
+        self.llm = llm
+        self.sampling_params_cls = sampling_params_cls
+        self.lora_request = lora_request
+
+    def generate_token_ids(self, prefixes: list[list[int]], seeds: list[int], max_tokens: int,
+                           temperature: float = 1.0, top_p: float = 1.0) -> list[list[int]]:
+        if not prefixes or len(prefixes) != len(seeds):
+            raise ValueError("SPSR_VLLM_REQUEST_SHAPE_INVALID")
+        prompts = [{"prompt_token_ids": list(map(int, prefix))} for prefix in prefixes]
+        parameters = [self.sampling_params_cls(temperature=float(temperature), top_p=float(top_p),
+            max_tokens=int(max_tokens), n=1, seed=int(seed), detokenize=False)
+            for seed in seeds]
+        outputs = self.llm.generate(prompts, parameters, lora_request=self.lora_request, use_tqdm=False)
+        if len(outputs) != len(prefixes):
+            raise RuntimeError("SPSR_VLLM_OUTPUT_COUNT_MISMATCH")
+        result = []
+        for request in outputs:
+            completions = getattr(request, "outputs", None)
+            if not isinstance(completions, list) or len(completions) != 1:
+                raise RuntimeError("SPSR_VLLM_EXPECTED_ONE_COMPLETION_PER_REQUEST")
+            result.append([int(token) for token in completions[0].token_ids])
+        return result
+
+
+def build_vllm_backend(model_id: str, revision: str, gpu_memory_utilization: float = 0.45,
+                       max_model_len: int = 8192, lora_adapter: str | None = None
+                       ) -> tuple[VLLMGenerationBackend | None, str | None]:
+    """Try initializing vLLM and return a concise fallback reason on any init failure."""
+    try:
+        from vllm import LLM, SamplingParams
+        options = {"model": model_id, "revision": revision, "dtype": "bfloat16",
+            "gpu_memory_utilization": float(gpu_memory_utilization),
+            "max_model_len": int(max_model_len), "enable_prefix_caching": True,
+            "trust_remote_code": False}
+        if lora_adapter:
+            options.update({"enable_lora": True, "max_lora_rank": 128})
+        llm = LLM(**options)
+        request = None
+        if lora_adapter:
+            from vllm.lora.request import LoRARequest
+            request = LoRARequest("spsr_student", 1, str(lora_adapter))
+        return VLLMGenerationBackend(llm, SamplingParams, request), None
+    except Exception as exc:
+        return None, f"{type(exc).__name__}: {exc}"
 
 
 def _sample_candidates(model, tokenizer, prefix_ids: list[int], count: int, max_tokens: int,
@@ -230,7 +279,11 @@ def _chunks_with_oom_fallback(items: list[Any], requested: int, operation):
     return outputs
 
 
-def clean_natural_response(model, tokenizer, prefix_ids: list[int], max_tokens: int, seed: int) -> list[int]:
+def clean_natural_response(model, tokenizer, prefix_ids: list[int], max_tokens: int, seed: int,
+                           generation_backend: VLLMGenerationBackend | None = None) -> list[int]:
+    if generation_backend is not None:
+        return generation_backend.generate_token_ids([prefix_ids], [seed], max_tokens,
+            temperature=1.0, top_p=1.0)[0]
     candidates, _ = _sample_candidates(model, tokenizer, prefix_ids, 1, max_tokens, seed,
                                        return_logps=False)
     return candidates[0]
@@ -239,15 +292,29 @@ def clean_natural_response(model, tokenizer, prefix_ids: list[int], max_tokens: 
 class SPSRDecoder:
     def __init__(self, model, tokenizer, carrier: dict[str, Any], key: np.ndarray,
                  beta: float, block_size: int = 32, max_response_tokens: int = 512,
-                 microbatch: int = 128, inference_batch_size: int = 32):
+                 microbatch: int = 128, inference_batch_size: int = 32,
+                 generation_backend: VLLMGenerationBackend | None = None):
         self.model, self.tokenizer = model, tokenizer
         self.carrier, self.key = carrier, np.asarray(key, dtype=np.float64)
         self.beta, self.block_size = float(beta), int(block_size)
         self.max_response_tokens, self.microbatch = int(max_response_tokens), int(microbatch)
         self.inference_batch_size = max(1, int(inference_batch_size))
+        self.generation_backend = generation_backend
         self.extractor = MiddleLayerFeatureExtractor(model, tokenizer, microbatch=microbatch)
         if self.key.shape != (carrier["basis"].shape[1],):
             raise ValueError("SPSR_PRIVATE_KEY_DIMENSION_MISMATCH")
+        device = next(model.parameters()).device
+        self.basis_tensor = torch.as_tensor(carrier["basis"], dtype=torch.float32, device=device)
+        self.whitening_tensor = torch.as_tensor(carrier["whitening"], dtype=torch.float32, device=device)
+        self.feature_mean_tensor = torch.as_tensor(carrier["feature_mean"], dtype=torch.float32, device=device)
+        self.key_tensor = torch.as_tensor(self.key, dtype=torch.float32, device=device)
+
+    def _project_and_score(self, features: torch.Tensor, valid: torch.Tensor) -> np.ndarray:
+        centered = features.to(device=self.basis_tensor.device, dtype=torch.float32) - self.feature_mean_tensor
+        projected = (centered @ self.basis_tensor) @ self.whitening_tensor.T
+        scores = projected @ self.key_tensor
+        scores = scores.masked_fill(~valid.to(device=scores.device, dtype=torch.bool), 0.0)
+        return scores.detach().cpu().numpy()
 
     @torch.inference_mode()
     def generate(self, prompt: str, prompt_id: str, seed: int, beta: float | None = None) -> dict[str, Any]:
@@ -258,27 +325,24 @@ class SPSRDecoder:
         generated: list[int] = []
         block_rng = np.random.default_rng(deterministic_seed(seed, prompt_id, "selection"))
         block_count = 0
-        clean_logp = 0.0
         started = __import__("time").monotonic()
         while len(generated) < self.max_response_tokens:
             remaining = self.max_response_tokens - len(generated)
             limit = min(self.block_size, remaining)
             prefix = prompt_ids + generated
-            candidates, candidate_logps = _sample_candidates(self.model, self.tokenizer, prefix,
+            candidates, _ = _sample_candidates(self.model, self.tokenizer, prefix,
                 count=8, max_tokens=limit,
-                seed=deterministic_seed(seed, prompt_id, "block", block_count))
+                seed=deterministic_seed(seed, prompt_id, "block", block_count), return_logps=False)
             if active_beta == 0.0:
                 chosen = int(block_rng.integers(len(candidates)))
             else:
                 prefixes = [prefix] * len(candidates)
-                standalone, valid = self.extractor.standalone_continuation_features(prefixes, candidates)
-                vectors = transform_features(standalone.numpy(), self.carrier)
-                scores = vectors @ self.key
-                scores[~valid.numpy()] = 0.0
+                standalone, valid = self.extractor.standalone_continuation_features(
+                    prefixes, candidates, return_device=True)
+                scores = self._project_and_score(standalone, valid)
                 chosen = select_candidate(scores, active_beta, block_rng)
             selected = candidates[chosen]
             generated.extend(selected)
-            clean_logp += candidate_logps[chosen]
             block_count += 1
             if not selected or (self.tokenizer.eos_token_id is not None and
                                 int(self.tokenizer.eos_token_id) in selected):
@@ -295,8 +359,6 @@ class SPSRDecoder:
             "truncated": len(generated) >= self.max_response_tokens and not (generated and
                 self.tokenizer.eos_token_id is not None and generated[-1] == self.tokenizer.eos_token_id),
             "roundtrip_equal": visible == roundtrip,
-            "teacher_clean_nll_sum": -clean_logp,
-            "teacher_clean_perplexity": math.exp(min(50.0, -clean_logp / max(len(generated), 1))),
             "elapsed_seconds": __import__("time").monotonic() - started,
             "sampling": {"candidate_count": 8, "block_size": self.block_size,
                          "temperature": 1.0, "top_p": 1.0, "beta": active_beta}}
@@ -312,6 +374,35 @@ class SPSRDecoder:
         requested = max(1, int(inference_batch_size or self.microbatch))
         started = [time.monotonic() for _ in requests]
         prefixes = [chat_prompt_ids(self.tokenizer, str(r["prompt"])) for r in requests]
+        if active_beta == 0.0:
+            # Clean text is independent of the carrier: decode once with KV cache,
+            # without candidate expansion, middle-layer extraction, or selection.
+            def sample_clean_chunk(indices):
+                prompts = [prefixes[index] for index in indices]
+                seeds = [deterministic_seed(int(requests[index]["seed"]), requests[index]["prompt_id"],
+                                            "direct-clean") for index in indices]
+                if self.generation_backend is not None:
+                    tokens = self.generation_backend.generate_token_ids(prompts, seeds,
+                        self.max_response_tokens, temperature=1.0, top_p=1.0)
+                else:
+                    tokens, _ = _sample_candidates_batch(self.model, self.tokenizer, prompts, seeds,
+                        self.max_response_tokens, temperature=1.0, top_p=1.0, return_logps=False)
+                return [(index, token_ids) for index, token_ids in zip(indices, tokens)]
+            clean_rows = _chunks_with_oom_fallback(list(range(len(requests))), requested,
+                                                    sample_clean_chunk)
+            by_index = {index: tokens for index, tokens in clean_rows}
+            rows = []
+            for index, request in enumerate(requests):
+                sampling = {"candidate_count": 1, "temperature": 1.0, "top_p": 1.0,
+                    "beta": 0.0, "max_new_tokens": self.max_response_tokens,
+                    "inference_implementation": "spsr_direct_clean_v1",
+                    "rng_protocol": "spsr-batch-rng-v1; deterministic request seeds, ordered inference chunks",
+                    "configured_inference_batch_size": requested}
+                row = _decode_row(self.tokenizer, by_index[index], str(request["prompt"]),
+                    str(request["prompt_id"]), time.monotonic() - started[index], sampling, None)
+                row["block_count"] = 1
+                rows.append(row)
+            return rows
         generated = [[] for _ in requests]
         blocks = [0] * len(requests)
         done = [False] * len(requests)
@@ -331,37 +422,49 @@ class SPSRDecoder:
             def sample_chunk(indices):
                 max_block = max(min(self.block_size, self.max_response_tokens - len(generated[i])) for i in indices)
                 candidate_count = 1 if active_beta == 0.0 else 8
-                flat_indices = [i for i in indices for _ in range(candidate_count)]
-                flat_candidates = [candidate for _ in indices for candidate in range(candidate_count)]
-                seeds = [deterministic_seed(int(requests[i]["seed"]), requests[i]["prompt_id"],
-                    "beta-zero-block" if active_beta == 0.0 else "marked-candidate",
-                    blocks[i], candidate) for i, candidate in zip(flat_indices, flat_candidates)]
-                candidates, candidate_logps = _sample_candidates_batch(self.model, self.tokenizer,
-                    [prefixes[i] + generated[i] for i in flat_indices], seeds, max_block,
-                    temperature=1.0, top_p=1.0, return_logps=active_beta != 0.0)
+                tasks = [(i, candidate) for i in indices for candidate in range(candidate_count)]
+                def sample_candidate_chunk(candidate_tasks):
+                    owners, choices = zip(*candidate_tasks)
+                    candidate_prefixes = [prefixes[i] + generated[i] for i in owners]
+                    seeds = [deterministic_seed(int(requests[i]["seed"]), requests[i]["prompt_id"],
+                        "beta-zero-block" if active_beta == 0.0 else "marked-candidate",
+                        blocks[i], candidate) for i, candidate in candidate_tasks]
+                    if self.generation_backend is not None:
+                        candidates = self.generation_backend.generate_token_ids(candidate_prefixes,
+                            seeds, max_block, temperature=1.0, top_p=1.0)
+                        candidate_logps = [None] * len(candidates)
+                    else:
+                        candidates, candidate_logps = _sample_candidates_batch(self.model, self.tokenizer,
+                            candidate_prefixes, seeds, max_block, temperature=1.0, top_p=1.0,
+                            return_logps=False)
+                    return list(zip(owners, choices, candidates, candidate_logps))
+                sampled_candidates = _chunks_with_oom_fallback(tasks, requested, sample_candidate_chunk)
+                by_owner: dict[int, list[tuple[list[int], float | None]]] = {i: [] for i in indices}
+                for owner, _choice, candidate, logp in sampled_candidates:
+                    by_owner[owner].append((candidate, logp))
                 grouped = []
-                cursor = 0
                 for i in indices:
-                    grouped.append((i, candidates[cursor:cursor + candidate_count],
-                                    candidate_logps[cursor:cursor + candidate_count]))
-                    cursor += candidate_count
+                    values = by_owner[i]
+                    grouped.append((i, [item[0] for item in values], [item[1] for item in values]))
                 return grouped
-            outputs = _chunks_with_oom_fallback(valid_active, requested, sample_chunk)
+            prompts_per_chunk = max(1, requested // (1 if active_beta == 0.0 else 8))
+            outputs = []
+            for offset in range(0, len(valid_active), prompts_per_chunk):
+                outputs.extend(sample_chunk(valid_active[offset:offset + prompts_per_chunk]))
             flat_for_features = [candidate for _, candidate_rows, _ in outputs
                                  for candidate in candidate_rows] if active_beta != 0.0 else []
             if flat_for_features:
                 feature_vectors, feature_valid = self.extractor.standalone_continuation_features(
                     [prefixes[i] + generated[i] for i, candidates, _ in outputs for _candidate in candidates],
-                    flat_for_features)
-                projected = transform_features(feature_vectors.numpy(), self.carrier)
-                projected[~feature_valid.numpy()] = 0.0
+                    flat_for_features, return_device=True)
+                projected = self._project_and_score(feature_vectors, feature_valid)
             feature_cursor = 0
             for i, candidate_rows, candidate_logps in outputs:
                 limit = min(self.block_size, self.max_response_tokens - len(generated[i]))
                 if active_beta == 0.0:
                     chosen = 0
                 else:
-                    scores = projected[feature_cursor:feature_cursor + len(candidate_rows)] @ self.key
+                    scores = projected[feature_cursor:feature_cursor + len(candidate_rows)]
                     feature_cursor += len(candidate_rows)
                     chosen = select_candidate(scores, active_beta, selectors[i])
                 selected = candidate_rows[chosen][:limit]
@@ -387,10 +490,6 @@ class SPSRDecoder:
                 str(request["prompt_id"]), time.monotonic() - started[i], sampling,
                 logps[i] if active_beta != 0.0 else None)
             row["block_count"] = blocks[i]
-            if active_beta != 0.0:
-                row["teacher_clean_nll_sum"] = -logps[i]
-                row["teacher_clean_perplexity"] = math.exp(min(50.0,
-                    -logps[i] / max(len(tokens), 1)))
             rows.append(row)
         return rows
 
@@ -422,7 +521,8 @@ def generate_student_response(model, tokenizer, prompt: str, prompt_id: str,
 def generate_student_responses_batch(model, tokenizer, prompts: list[dict[str, Any]],
                                      seed: int, max_tokens: int = 512,
                                      temperature: float = .8, top_p: float = 1.0,
-                                     inference_batch_size: int = 16) -> list[dict[str, Any]]:
+                                     inference_batch_size: int = 16,
+                                     generation_backend: VLLMGenerationBackend | None = None) -> list[dict[str, Any]]:
     """Generate one response per prompt with left-padded batched inference."""
     import time
     starts = time.monotonic()
@@ -430,9 +530,15 @@ def generate_student_responses_batch(model, tokenizer, prompts: list[dict[str, A
         "prefix": chat_prompt_ids(tokenizer, str(row["prompt"])),
         "seed": deterministic_seed(seed, row["prompt_id"], "student")} for row in prompts]
     def sample_chunk(chunk):
-        candidates, logps = _sample_candidates_batch(model, tokenizer,
-            [item["prefix"] for item in chunk], [item["seed"] for item in chunk], max_tokens,
-            temperature=temperature, top_p=top_p, return_logps=False)
+        if generation_backend is not None:
+            candidates = generation_backend.generate_token_ids([item["prefix"] for item in chunk],
+                [item["seed"] for item in chunk], max_tokens,
+                temperature=temperature, top_p=top_p)
+            logps = [None] * len(candidates)
+        else:
+            candidates, logps = _sample_candidates_batch(model, tokenizer,
+                [item["prefix"] for item in chunk], [item["seed"] for item in chunk], max_tokens,
+                temperature=temperature, top_p=top_p, return_logps=False)
         return [(item, tokens, logp) for item, tokens, logp in zip(chunk, candidates, logps)]
     sampled = _chunks_with_oom_fallback(requests, inference_batch_size, sample_chunk)
     if len(sampled) != len(requests):
@@ -442,6 +548,7 @@ def generate_student_responses_batch(model, tokenizer, prompts: list[dict[str, A
         row = _decode_row(tokenizer, tokens, item["prompt"], item["prompt_id"],
             time.monotonic() - starts, {"temperature": temperature, "top_p": top_p,
             "max_new_tokens": max_tokens, "inference_implementation": "spsr_batched_student_v1",
+            "generation_backend": "vllm" if generation_backend is not None else "transformers_hf",
             "rng_protocol": "spsr-batch-rng-v1; deterministic request seeds, order-stable microbatches",
             "configured_inference_batch_size": int(inference_batch_size)}, logp)
         rows.append(row)
@@ -471,3 +578,25 @@ def response_features(extractor: MiddleLayerFeatureExtractor, tokenizer, respons
         empty.append(not bool(token_row))
         counts.append(len(token_row))
     return np.asarray(result, dtype=np.float64), empty, counts
+
+
+@torch.inference_mode()
+def raw_response_block_features(extractor: MiddleLayerFeatureExtractor, tokenizer,
+                                responses: list[str], block_size: int = 32
+                                ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[bool], list[int]]:
+    """Extract carrier-independent block vectors, validity and response offsets."""
+    token_rows = [list(map(int, tokenizer.encode(text, add_special_tokens=False))) for text in responses]
+    blocks = [partition_blocks(tokens, block_size) for tokens in token_rows]
+    flat = [block for row in blocks for block in row]
+    if flat:
+        features, valid = extractor.standalone_block_features(flat)
+        feature_rows = features.detach().float().cpu().numpy()
+        valid_rows = valid.detach().bool().cpu().numpy()
+    else:
+        feature_rows = np.zeros((0, int(extractor.model.config.hidden_size)), dtype=np.float32)
+        valid_rows = np.zeros((0,), dtype=np.bool_)
+    offsets = [0]
+    for row_blocks in blocks:
+        offsets.append(offsets[-1] + len(row_blocks))
+    return (feature_rows, valid_rows, np.asarray(offsets, dtype=np.int64),
+            [not bool(tokens) for tokens in token_rows], [len(tokens) for tokens in token_rows])

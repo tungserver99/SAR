@@ -1,0 +1,21 @@
+#!/bin/bash
+#PBS -N SPSR_NA_All
+#PBS -q med_gpuq
+#PBS -l ncpus=8
+#PBS -l ngpus=1
+#PBS -l mem=64gb
+#PBS -l walltime=24:00:00
+#PBS -j oe
+
+set -e
+
+cd "$PBS_O_WORKDIR"
+
+source "$HOME/miniconda3/etc/profile.d/conda.sh"
+conda activate llmfin
+
+export PYTHONUNBUFFERED=1
+
+nvidia-smi
+
+bash spsr/run_all.sh

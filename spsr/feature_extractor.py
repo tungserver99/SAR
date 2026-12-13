@@ -93,17 +93,18 @@ class MiddleLayerFeatureExtractor:
         return output
 
     @torch.inference_mode()
-    def _hidden_pooled(self, sequences: list[list[int]], masks: list[list[bool]] | None = None
+    def _hidden_pooled(self, sequences: list[list[int]], masks: list[list[bool]] | None = None,
+                       return_device: bool = False
                        ) -> tuple[torch.Tensor, torch.Tensor]:
         """Capture and pool middle-layer token states on-device, returning only row vectors."""
         if not sequences:
-            return (torch.empty((0, self.model.config.hidden_size)),
-                    torch.empty((0,), dtype=torch.bool))
+            return (torch.empty((0, self.model.config.hidden_size), device=self.device if return_device else "cpu"),
+                    torch.empty((0,), dtype=torch.bool, device=self.device if return_device else "cpu"))
         if masks is None:
             masks = [[int(token) not in self.special_ids for token in row] for row in sequences]
         if len(masks) != len(sequences) or any(len(a) != len(b) for a, b in zip(sequences, masks)):
             raise ValueError("SPSR_FEATURE_MASK_SHAPE_MISMATCH")
-        pooled_rows, validity = [], []
+        pooled_rows, pooled_batches, validity = [], [], []
         cursor = 0
         microbatch = self.microbatch
         while cursor < len(sequences):
@@ -111,7 +112,11 @@ class MiddleLayerFeatureExtractor:
             batch_masks = masks[cursor:cursor + microbatch]
             width = max((len(row) for row in batch), default=0)
             if width == 0:
-                pooled_rows.extend(torch.zeros((len(batch), self.model.config.hidden_size), dtype=torch.float32))
+                if return_device:
+                    pooled_batches.append(torch.zeros((len(batch), self.model.config.hidden_size),
+                        device=self.device, dtype=torch.float32))
+                else:
+                    pooled_rows.extend(torch.zeros((len(batch), self.model.config.hidden_size), dtype=torch.float32))
                 validity.extend([False] * len(batch))
                 cursor += len(batch)
                 continue
@@ -162,14 +167,20 @@ class MiddleLayerFeatureExtractor:
             counts = pool_mask.sum(dim=1)
             sums = (states * pool_mask.unsqueeze(-1)).sum(dim=1)
             batch_pooled = sums / counts.clamp_min(1).unsqueeze(-1)
-            pooled_rows.extend(batch_pooled.detach().cpu().unbind(0))
+            if return_device:
+                pooled_batches.append(batch_pooled.detach())
+            else:
+                pooled_rows.extend(batch_pooled.detach().cpu().unbind(0))
             validity.extend((counts > 0).detach().cpu().tolist())
             cursor += len(batch)
-        return torch.stack(pooled_rows), torch.as_tensor(validity, dtype=torch.bool)
+        pooled = torch.cat(pooled_batches, dim=0) if return_device else torch.stack(pooled_rows)
+        valid = torch.as_tensor(validity, dtype=torch.bool, device=self.device if return_device else "cpu")
+        return pooled, valid
 
     @torch.inference_mode()
     def standalone_continuation_features(self, prefixes: list[list[int]],
-                                        continuations: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor]:
+                                        continuations: list[list[int]],
+                                        return_device: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute only the standalone continuation view used by marked candidate ranking."""
         if len(prefixes) != len(continuations):
             raise ValueError("SPSR_PAIRED_VIEW_COUNT_MISMATCH")
@@ -181,7 +192,7 @@ class MiddleLayerFeatureExtractor:
             tokens = [int(token) for token in self.tokenizer.encode(text, add_special_tokens=False)]
             sequences.append(tokens)
             masks.append([int(token) not in self.special_ids for token in tokens])
-        return self._hidden_pooled(sequences, masks)
+        return self._hidden_pooled(sequences, masks, return_device=return_device)
 
     @torch.inference_mode()
     def continuation_views(self, prefixes: list[list[int]], continuations: list[list[int]]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

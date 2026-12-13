@@ -7,19 +7,119 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from spsr.carrier import fit_stable_subspace, transform_features
+from spsr.carrier import fit_noise_aware_subspace, fit_stable_subspace, transform_features
 from spsr.feature_extractor import mean_pool, partition_blocks
 from spsr.generator import calibrate_beta, candidate_probabilities, select_candidate
 from spsr.inference import (_sample_candidates, _sample_candidates_batch, chat_prompt_ids,
                             SPSRDecoder, _chunks_with_oom_fallback, generate_student_response,
-                            generate_student_responses_batch, response_features)
-from spsr.statistics import aggregate_query_groups, compare_populations, exact_rademacher_tail
+                            generate_student_responses_batch, response_features,
+                            VLLMGenerationBackend)
+from spsr.statistics import aggregate_query_groups, compare_populations, exact_rademacher_tail, _heldout_tpr_at_fpr
 from spsr.pipeline import (_generate_population, _response_features_with_progress,
                            _reusable_batch, _write_batch, SPSRCheckpointedPause,
                            _copy_spsr_student_artifacts, _student_report, load_config)
+from spsr.data import prepare_spsr_cohorts
+from sar_pipeline import atomic_json, atomic_jsonl, sha256_file, stable_digest, validate_prompt_splits
 
 
 class SPSRCoreTests(unittest.TestCase):
+    def test_vllm_backend_uses_prompt_token_ids_and_per_request_sampling_seeds(self):
+        class SamplingParams:
+            def __init__(self, **kwargs):
+                self.values = kwargs
+
+        class LLM:
+            def generate(self, prompts, params, lora_request=None, use_tqdm=True):
+                self.call = (prompts, params, lora_request, use_tqdm)
+                return [type("Request", (), {"outputs": [type("Completion", (), {"token_ids": [seed]})()]})()
+                    for seed in [item.values["seed"] for item in params]]
+
+        llm = LLM()
+        lora = object()
+        backend = VLLMGenerationBackend(llm, SamplingParams, lora_request=lora)
+        tokens = backend.generate_token_ids([[1, 2], [3]], [11, 12], max_tokens=17,
+            temperature=0.8, top_p=1.0)
+        prompts, params, sent_lora, use_tqdm = llm.call
+        self.assertEqual(prompts, [{"prompt_token_ids": [1, 2]}, {"prompt_token_ids": [3]}])
+        self.assertEqual([item.values["seed"] for item in params], [11, 12])
+        self.assertTrue(all(item.values["max_tokens"] == 17 for item in params))
+        self.assertIs(sent_lora, lora)
+        self.assertFalse(use_tqdm)
+        self.assertEqual(tokens, [[11], [12]])
+
+    def test_spsr_imported_cohorts_are_verified_without_portable_bundle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "repo"
+            output = Path(temp) / "run"
+            cohort_dir = output / "cohorts"
+            train = [{"prompt_id": "tr1", "prompt": "train"}]
+            validation = [{"prompt_id": "va1", "prompt": "validation"}]
+            evaluation = [{"prompt_id": "ev1", "prompt": "evaluation"}]
+            calibration = [{"prompt_id": "ca1", "prompt": "calibration"}]
+            cohort_dir.mkdir(parents=True)
+            atomic_jsonl(cohort_dir / "train.jsonl", train)
+            atomic_jsonl(cohort_dir / "train_validation.jsonl", validation)
+            atomic_jsonl(cohort_dir / "evaluation.jsonl", evaluation)
+            atomic_jsonl(cohort_dir / "spsr_calibration.jsonl", calibration)
+            cohort_manifest = {"train_rows_sha256": stable_digest(train),
+                "validation_rows_sha256": stable_digest(validation),
+                "evaluation_rows_sha256": stable_digest(evaluation)}
+            atomic_json(cohort_dir / "manifest.json", cohort_manifest)
+            audit = validate_prompt_splits(train, validation, evaluation, calibration)
+            atomic_json(cohort_dir / "spsr_calibration_manifest.json", {
+                "count": 1, "calibration_rows_sha256": stable_digest(calibration),
+                "cohort_manifest_sha256": sha256_file(cohort_dir / "manifest.json"),
+                "disjoint_audit": audit})
+            with patch("spsr.data.prepare_cohorts", side_effect=AssertionError("must use imported cohorts")):
+                result = prepare_spsr_cohorts(root, output, calibration_count=1)
+            self.assertEqual(result["spsr_calibration"], calibration)
+            self.assertEqual(result["train"], train)
+
+    def test_tpr_at_one_percent_fpr_uses_disjoint_query_groups(self):
+        negatives = np.random.default_rng(44).permutation(2000).astype(float)
+        results = {
+            "positive": {"groups": [{"Q": 10, "group_index": i, "directional_score": 3000.0 + float(score)}
+                                      for i, score in enumerate(negatives)]},
+            "negative": {"groups": [{"Q": 10, "group_index": i, "directional_score": float(score)}
+                                      for i, score in enumerate(negatives)]},
+        }
+        metric = _heldout_tpr_at_fpr(results, "positive", "negative", 10, 0.01)
+        self.assertEqual(metric["tpr"], 1.0)
+        self.assertLessEqual(abs(metric["observed_fpr"] - 0.01), 0.015)
+
+    def test_noise_aware_carrier_solves_regularized_generalized_eigenproblem_and_whitens(self):
+        rng = np.random.default_rng(412)
+        groups, pairs, hidden = 6, 16, 9
+        shared = rng.normal(size=(groups, 1, hidden)) * 4.0
+        latent = rng.normal(size=(groups, pairs, 3))
+        projection = rng.normal(size=(hidden, 3))
+        view_a = shared + latent @ projection.T + rng.normal(size=(groups, pairs, hidden)) * 0.2
+        view_b = shared + latent @ projection.T + rng.normal(size=(groups, pairs, hidden)) * 0.3
+        result = fit_noise_aware_subspace(view_a, view_b, dimension=3)
+
+        self.assertEqual(result["basis"].shape, (hidden, 3))
+        self.assertEqual(result["whitening"].shape, (3, 3))
+        self.assertTrue(np.all(result["generalized_eigenvalues"] > 0))
+        self.assertTrue(np.allclose(result["noise_covariance_regularized"],
+                                    result["noise_covariance_regularized"].T))
+        left = result["stable_covariance"] @ result["basis"]
+        right = result["noise_covariance_regularized"] @ result["basis"]
+        self.assertTrue(np.allclose(left, right * result["generalized_eigenvalues"], atol=1e-7, rtol=1e-6))
+        self.assertLess(result["whitening_error_fro"], 1e-4)
+        self.assertGreater(result["noise_shrinkage"], 0.0)
+        self.assertLessEqual(result["noise_shrinkage"], 1.0)
+        self.assertGreater(result["noise_regularization"], 0.0)
+        self.assertTrue(all(result["basis"][np.argmax(np.abs(result["basis"][:, j])), j] > 0
+                            for j in range(3)))
+
+    def test_noise_aware_carrier_rejects_insufficient_positive_generalized_rank(self):
+        a = np.zeros((4, 5, 6), dtype=np.float64)
+        b = a.copy()
+        a[:, :, 0] = np.arange(5)
+        b[:, :, 0] = np.arange(5)
+        with self.assertRaisesRegex(ValueError, "FEWER_THAN_3_POSITIVE_GENERALIZED_EIGENVALUES"):
+            fit_noise_aware_subspace(a, b, dimension=3)
+
     def test_r128_e3_spsr_config_has_requested_values(self):
         config = load_config()
         self.assertEqual(config["sft"]["train_samples"], 2000)
@@ -111,7 +211,7 @@ class SPSRCoreTests(unittest.TestCase):
         self.assertIn("original_llama_fpr_at_1e_4", csv_text)
         self.assertIn("clean_distilled_llama_fpr_at_1e_4", csv_text)
 
-    def test_beta_zero_batch_stops_each_request_independently(self):
+    def test_beta_zero_batch_generates_each_clean_response_directly_once(self):
         class Tokenizer:
             eos_token_id = 2
             pad_token_id = 0
@@ -150,10 +250,11 @@ class SPSRCoreTests(unittest.TestCase):
             block_size=2, max_response_tokens=4, inference_batch_size=2)
         rows = decoder.generate_batch([{"prompt": "1", "prompt_id": "a", "seed": 1},
             {"prompt": "2", "prompt_id": "b", "seed": 2}], beta=0.0, inference_batch_size=2)
-        self.assertEqual(model.batch_sizes, [2, 1])
+        self.assertEqual(model.batch_sizes, [2])
         self.assertEqual([row["prompt_id"] for row in rows], ["a", "b"])
-        self.assertEqual([row["block_count"] for row in rows], [1, 2])
-        self.assertTrue(all(row["eos_terminated"] for row in rows))
+        self.assertEqual([row["block_count"] for row in rows], [1, 1])
+        self.assertTrue(rows[0]["eos_terminated"])
+        self.assertEqual(rows[0]["sampling"]["inference_implementation"], "spsr_direct_clean_v1")
 
     def test_legacy_batch_receipt_remains_reusable(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -184,6 +285,31 @@ class SPSRCoreTests(unittest.TestCase):
             second = _response_features_with_progress(*args, source_order=["a", "b"])
         self.assertTrue(np.array_equal(first[0], second[0]))
         self.assertEqual(extractor.calls, 1)
+
+    def test_raw_feature_cache_survives_carrier_changes(self):
+        class Tokenizer:
+            def encode(self, text, add_special_tokens=False):
+                return [int(piece) for piece in text.split()] if text else []
+
+        class Extractor:
+            layer_index = 5
+            calls = 0
+
+            def standalone_block_features(self, blocks):
+                self.calls += 1
+                return torch.tensor([[float(sum(block)), float(len(block))] for block in blocks]), torch.ones(len(blocks), dtype=torch.bool)
+
+        extractor = Extractor()
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            first_carrier = {"basis": np.eye(2), "whitening": np.eye(2), "feature_mean": np.zeros(2)}
+            second_carrier = {"basis": np.eye(2), "whitening": np.eye(2), "feature_mean": np.array([1.0, 0.0])}
+            first, _, _ = _response_features_with_progress(extractor, Tokenizer(), ["1 2 3"],
+                first_carrier, 2, "cached raw", output, source_order=["p1"])
+            second, _, _ = _response_features_with_progress(extractor, Tokenizer(), ["1 2 3"],
+                second_carrier, 2, "cached raw", output, source_order=["p1"])
+        self.assertEqual(extractor.calls, 1)
+        self.assertFalse(np.allclose(first, second))
 
     def test_generation_pause_happens_after_atomic_checkpoint_and_resume_reuses_it(self):
         class Decoder:
@@ -262,12 +388,13 @@ class SPSRCoreTests(unittest.TestCase):
         extractor.tokenizer = Tokenizer()
         extractor.special_ids = {0, 2}
         extractor.model = type("Model", (), {"config": type("Config", (), {"hidden_size": 2})()})()
-        extractor._hidden_pooled = lambda sequences, masks=None: (
+        extractor._hidden_pooled = lambda sequences, masks=None, return_device=False: (
             torch.tensor([[3.0, 4.0]] * len(sequences)), torch.ones(len(sequences), dtype=torch.bool))
-        features, valid = extractor.standalone_continuation_features([[1]], [[0, 5, 2]])
+        features, valid = extractor.standalone_continuation_features([[1]], [[0, 5, 2]], return_device=True)
         self.assertEqual(extractor.tokenizer.decoded, [5])
         self.assertEqual(extractor.tokenizer.encoded, ("visible text", False))
         self.assertTrue(torch.equal(features, torch.tensor([[3.0, 4.0]])))
+        self.assertEqual(features.device.type, "cpu")
         self.assertEqual(valid.tolist(), [True])
 
     def test_batched_candidate_sampling_left_pads_and_returns_in_request_order(self):

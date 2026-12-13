@@ -58,7 +58,20 @@ def _log_progress(stage: str, current: int | None = None, total: int | None = No
             timing = f" | elapsed {_format_duration(elapsed)}, ETA ~{_format_duration(eta)}"
         else:
             timing = " | ETA pending first completed unit"
-    print(f"[SAR] {stage}{position}{suffix}{timing}", file=sys.stderr, flush=True)
+    line = f"[SAR] {stage}{position}{suffix}{timing}"
+    print(line, file=sys.stderr, flush=True)
+    log_path = os.environ.get("SAR_LOG_FILE")
+    if log_path:
+        try:
+            target = Path(log_path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("a", encoding="utf-8") as stream:
+                stream.write(line + "\n")
+                stream.flush()
+        except OSError:
+            # Keep console progress available if a redirected log filesystem
+            # is temporarily unavailable.
+            pass
 
 
 def atomic_json(path: str | Path, value: Any) -> None:
