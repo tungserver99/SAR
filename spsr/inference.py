@@ -42,6 +42,36 @@ def chat_prompt_ids(tokenizer, prompt: str) -> list[int]:
         raise ValueError("SPSR_CHAT_TEMPLATE_OUTPUT_INVALID_INPUT_IDS") from exc
 
 
+def teacher_inference_dtype(bf16_supported: bool | None = None) -> torch.dtype:
+    """Choose BF16 when the active accelerator supports it, otherwise FP16."""
+    if bf16_supported is None:
+        bf16_supported = bool(torch.cuda.is_available() and torch.cuda.is_bf16_supported())
+    return torch.bfloat16 if bf16_supported else torch.float16
+
+
+def _legacy_cache(cache):
+    if hasattr(cache, "to_legacy_cache"):
+        return cache.to_legacy_cache()
+    return tuple(cache)
+
+
+def _repeat_cache_view(cache, count: int):
+    """Expand a single-row KV cache as zero-copy candidate views."""
+    result = []
+    for key, value in _legacy_cache(cache):
+        if key.shape[0] != 1 or value.shape[0] != 1:
+            raise ValueError("SPSR_OPTIMIZED_CACHE_EXPECTS_SINGLE_PROMPT")
+        result.append((key.expand(int(count), *key.shape[1:]),
+                       value.expand(int(count), *value.shape[1:])))
+    return tuple(result)
+
+
+def _select_cache_row(cache, index: int):
+    """Materialize only the selected candidate's cache for the next block."""
+    return tuple((key[index:index + 1].contiguous(), value[index:index + 1].contiguous())
+                 for key, value in _legacy_cache(cache))
+
+
 def load_teacher(config: dict[str, Any]):
     from transformers import AutoModelForCausalLM, AutoTokenizer
     if not torch.cuda.is_available():
@@ -49,7 +79,7 @@ def load_teacher(config: dict[str, Any]):
     model_id, revision = config["teacher"]["model_id"], config["teacher"]["revision"]
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision, trust_remote_code=False)
     model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision,
-        torch_dtype=torch.bfloat16, attn_implementation="sdpa", trust_remote_code=False).to("cuda").eval()
+        torch_dtype=teacher_inference_dtype(), attn_implementation="sdpa", trust_remote_code=False).to("cuda").eval()
     model.requires_grad_(False)
     resolved = getattr(model.config, "_commit_hash", None)
     if resolved and resolved != revision:
@@ -300,6 +330,7 @@ class SPSRDecoder:
         self.max_response_tokens, self.microbatch = int(max_response_tokens), int(microbatch)
         self.inference_batch_size = max(1, int(inference_batch_size))
         self.generation_backend = generation_backend
+        self.top_p = 1.0
         self.extractor = MiddleLayerFeatureExtractor(model, tokenizer, microbatch=microbatch)
         if self.key.shape != (carrier["basis"].shape[1],):
             raise ValueError("SPSR_PRIVATE_KEY_DIMENSION_MISMATCH")
@@ -492,6 +523,146 @@ class SPSRDecoder:
             row["block_count"] = blocks[i]
             rows.append(row)
         return rows
+
+
+class OptimizedSPSRDecoder(SPSRDecoder):
+    """SPSR decoder that prefills once and branches candidate KV views per block."""
+
+    def __init__(self, *args, candidate_count: int = 8, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.candidate_count = int(candidate_count)
+        if self.candidate_count != 8:
+            raise ValueError("SPSR_OPTIMIZED_CANDIDATE_COUNT_MUST_BE_8")
+
+    @staticmethod
+    def _model_step(model, token_ids, cache, attention_mask, position_ids, cache_position):
+        options = {"input_ids": token_ids, "past_key_values": cache,
+            "attention_mask": attention_mask, "position_ids": position_ids, "use_cache": True}
+        try:
+            return model(**options, cache_position=cache_position)
+        except TypeError as exc:
+            if "cache_position" not in str(exc):
+                raise
+            return model(**options)
+
+    @torch.inference_mode()
+    def generate_candidates_with_cache(self, base_cache, next_logits: torch.Tensor,
+                                       base_attention_mask: torch.Tensor, max_tokens: int,
+                                       seed: int):
+        """Sample eight continuations in parallel and return each final KV state."""
+        count = self.candidate_count
+        device = next_logits.device
+        cache = _repeat_cache_view(base_cache, count)
+        logits = next_logits.expand(count, -1)
+        past_length = int(base_attention_mask.shape[-1])
+        masks = base_attention_mask.expand(count, -1)
+        candidates: list[list[int]] = [[] for _ in range(count)]
+        sampled_steps = []
+        eos = self.tokenizer.eos_token_id
+        pad = self.tokenizer.pad_token_id
+        pad = int(pad if pad is not None else (eos if eos is not None else 0))
+        finished = torch.zeros(count, dtype=torch.bool, device=device)
+        devices = [device.index if device.index is not None else torch.cuda.current_device()] \
+            if device.type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(int(seed))
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(int(seed))
+            for _ in range(int(max_tokens)):
+                probabilities = torch.softmax(logits.float(), dim=-1)
+                if self.top_p < 1.0:
+                    sorted_probs, sorted_indices = probabilities.sort(descending=True, dim=-1)
+                    remove = sorted_probs.cumsum(dim=-1) - sorted_probs > self.top_p
+                    sorted_probs.masked_fill_(remove, 0.0)
+                    filtered = torch.zeros_like(probabilities).scatter(1, sorted_indices, sorted_probs)
+                    probabilities = filtered / filtered.sum(dim=-1, keepdim=True)
+                sampled = torch.multinomial(probabilities, num_samples=1).squeeze(1)
+                sampled = torch.where(finished, torch.full_like(sampled, pad), sampled)
+                active = ~finished
+                sampled_steps.append(sampled)
+                if eos is not None:
+                    finished |= active & sampled.eq(int(eos))
+                masks = torch.cat((masks, active.to(dtype=masks.dtype).unsqueeze(1)), dim=1)
+                positions = (masks.cumsum(dim=-1) - 1)[:, -1:]
+                token_ids = sampled.unsqueeze(1)
+                cache_position = torch.arange(past_length, past_length + 1,
+                                              device=device, dtype=torch.long)
+                output = self._model_step(self.model, token_ids, cache, masks, positions,
+                                          cache_position)
+                cache = _legacy_cache(output.past_key_values)
+                logits = output.logits[:, -1, :]
+                past_length += 1
+        generated = torch.stack(sampled_steps, dim=1).cpu().tolist() if sampled_steps else [[] for _ in range(count)]
+        for row, tokens in enumerate(generated):
+            for token in tokens:
+                if eos is not None and int(token) == int(eos):
+                    candidates[row].append(int(token))
+                    break
+                candidates[row].append(int(token))
+        return candidates, cache, logits, masks
+
+    @torch.inference_mode()
+    def generate(self, prompt: str, prompt_id: str, seed: int,
+                 beta: float | None = None) -> dict[str, Any]:
+        import time
+        active_beta = self.beta if beta is None else float(beta)
+        if active_beta == 0.0:
+            return super().generate_batch([{"prompt": prompt, "prompt_id": prompt_id,
+                "seed": seed}], beta=0.0)[0]
+        started = time.monotonic()
+        device = next(self.model.parameters()).device
+        prompt_ids = chat_prompt_ids(self.tokenizer, prompt)
+        input_ids = torch.as_tensor(prompt_ids, device=device, dtype=torch.long).reshape(1, -1)
+        attention_mask = torch.ones_like(input_ids)
+        output = self.model(input_ids=input_ids, attention_mask=attention_mask,
+                            use_cache=True, return_dict=True)
+        base_cache = _legacy_cache(output.past_key_values)
+        next_logits = output.logits[:, -1, :]
+        generated: list[int] = []
+        block_rng = np.random.default_rng(deterministic_seed(seed, prompt_id, "selection"))
+        block_count = 0
+        while len(generated) < self.max_response_tokens:
+            limit = min(self.block_size, self.max_response_tokens - len(generated))
+            candidates, candidate_cache, candidate_logits, candidate_masks = \
+                self.generate_candidates_with_cache(base_cache, next_logits, attention_mask,
+                    limit, deterministic_seed(seed, prompt_id, "block", block_count))
+            prefixes = [prompt_ids + generated] * len(candidates)
+            features, valid = self.extractor.standalone_continuation_features(
+                prefixes, candidates, return_device=True)
+            scores = self._project_and_score(features, valid)
+            chosen = select_candidate(scores, active_beta, block_rng)
+            selected = candidates[chosen]
+            generated.extend(selected)
+            block_count += 1
+            if not selected or (self.tokenizer.eos_token_id is not None and
+                                int(self.tokenizer.eos_token_id) in selected):
+                break
+            base_cache = _select_cache_row(candidate_cache, chosen)
+            next_logits = candidate_logits[chosen:chosen + 1]
+            attention_mask = candidate_masks[chosen:chosen + 1]
+        special_ids = set(getattr(self.tokenizer, "all_special_ids", []))
+        visible = [token for token in generated if token not in special_ids]
+        response = self.tokenizer.decode(generated, skip_special_tokens=True,
+                                         clean_up_tokenization_spaces=False)
+        roundtrip = list(self.tokenizer.encode(response, add_special_tokens=False))
+        eos = self.tokenizer.eos_token_id
+        return {"prompt_id": str(prompt_id), "prompt": prompt, "response": response,
+            "generated_token_count": len(generated), "visible_token_count": len(visible),
+            "block_count": block_count, "eos_terminated": bool(generated and eos is not None and generated[-1] == eos),
+            "truncated": len(generated) >= self.max_response_tokens and not
+                (generated and eos is not None and generated[-1] == eos),
+            "roundtrip_equal": visible == roundtrip,
+            "elapsed_seconds": time.monotonic() - started,
+            "sampling": {"candidate_count": self.candidate_count, "block_size": self.block_size,
+                "temperature": 1.0, "top_p": 1.0, "beta": active_beta,
+                "inference_implementation": "spsr_shared_prefix_kv_v1"}}
+
+    @torch.inference_mode()
+    def generate_batch(self, requests: list[dict[str, Any]], beta: float | None = None,
+                       inference_batch_size: int | None = None) -> list[dict[str, Any]]:
+        active_beta = self.beta if beta is None else float(beta)
+        return [self.generate(str(row["prompt"]), str(row["prompt_id"]),
+                    int(row["seed"]), beta=active_beta) for row in requests]
 
 
 @torch.inference_mode()

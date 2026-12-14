@@ -13,7 +13,8 @@ from spsr.generator import calibrate_beta, candidate_probabilities, select_candi
 from spsr.inference import (_sample_candidates, _sample_candidates_batch, chat_prompt_ids,
                             SPSRDecoder, _chunks_with_oom_fallback, generate_student_response,
                             generate_student_responses_batch, response_features,
-                            VLLMGenerationBackend)
+                            VLLMGenerationBackend, OptimizedSPSRDecoder,
+                            _repeat_cache_view, _select_cache_row, teacher_inference_dtype)
 from spsr.statistics import aggregate_query_groups, compare_populations, exact_rademacher_tail, _heldout_tpr_at_fpr
 from spsr.pipeline import (_generate_population, _response_features_with_progress,
                            _reusable_batch, _write_batch, SPSRCheckpointedPause,
@@ -113,6 +114,53 @@ class SPSRCoreTests(unittest.TestCase):
         self.assertTrue(np.array_equal(first["basis"], second["basis"]))
         self.assertTrue(np.array_equal(first["key"], second["key"]))
         self.assertAlmostEqual(float(np.linalg.norm(first["key"])), 1.0)
+
+    def test_optimized_cache_forks_with_expanded_views_and_selects_one_row(self):
+        key = torch.arange(12, dtype=torch.float32).reshape(1, 2, 3, 2)
+        value = key + 1
+        expanded = _repeat_cache_view(((key, value),), 8)
+        self.assertEqual(expanded[0][0].shape, (8, 2, 3, 2))
+        self.assertEqual(expanded[0][0].stride(0), 0)
+        selected = _select_cache_row(expanded, 5)
+        self.assertEqual(selected[0][0].shape, (1, 2, 3, 2))
+        self.assertTrue(torch.equal(selected[0][0], key))
+
+    def test_optimized_decoder_generates_eight_candidates_from_one_shared_cache(self):
+        class FakeModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.anchor = torch.nn.Parameter(torch.zeros(()))
+                self.batch_sizes = []
+
+            def __call__(self, input_ids, past_key_values, attention_mask, position_ids,
+                         use_cache, cache_position=None):
+                self.batch_sizes.append(input_ids.shape[0])
+                key, value = past_key_values[0]
+                appended = input_ids.float().reshape(input_ids.shape[0], 1, 1, 1)
+                key = torch.cat((key, appended), dim=-2)
+                value = torch.cat((value, appended), dim=-2)
+                logits = torch.zeros((input_ids.shape[0], 1, 6), device=input_ids.device)
+                logits[..., 1] = 10.0
+                return type("Output", (), {"past_key_values": ((key, value),),
+                                           "logits": logits})()
+
+        decoder = OptimizedSPSRDecoder.__new__(OptimizedSPSRDecoder)
+        decoder.candidate_count = 8
+        decoder.top_p = 1.0
+        decoder.model = FakeModel()
+        decoder.tokenizer = type("Tokenizer", (), {"eos_token_id": 5, "pad_token_id": 0})()
+        cache = ((torch.zeros((1, 1, 2, 1)), torch.zeros((1, 1, 2, 1))),)
+        logits = torch.tensor([[0.0, 10.0, 0.0, 0.0, 0.0, 0.0]])
+        candidates, selected_cache, _, masks = decoder.generate_candidates_with_cache(
+            cache, logits, torch.ones((1, 2), dtype=torch.long), max_tokens=3, seed=21)
+        self.assertEqual(candidates, [[1, 1, 1]] * 8)
+        self.assertEqual(decoder.model.batch_sizes, [8, 8, 8])
+        self.assertEqual(selected_cache[0][0].shape, (8, 1, 5, 1))
+        self.assertEqual(masks.shape, (8, 5))
+
+    def test_teacher_inference_dtype_uses_fp16_when_bf16_is_unsupported(self):
+        self.assertEqual(teacher_inference_dtype(False), torch.float16)
+        self.assertEqual(teacher_inference_dtype(True), torch.bfloat16)
 
     def test_noise_aware_carrier_solves_regularized_generalized_eigenproblem_and_whitens(self):
         rng = np.random.default_rng(412)

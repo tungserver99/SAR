@@ -68,10 +68,10 @@ The Teacher detection gate is reported but does not prevent the student run when
 
 ### Benchmark teacher inference without experiment artifacts
 
-On a CUDA machine with the SPSR dependencies installed, compare clean and SPSR generation through Transformers and vLLM:
+On a CUDA machine with the SPSR dependencies installed, compare clean Transformers, the original SPSR Transformers decoder, and the optimized shared-prefix SPSR Transformers decoder:
 
 ```bash
 bash spsr/benchmark_inference.sh
 ```
 
-This standalone microbenchmark uses the pinned Qwen teacher, eight fixed prompts, one warm-up prompt per configuration, and a deterministic synthetic 32-dimensional carrier with beta `1.1845`. It does not need calibration outputs, the portable bundle, UTS data, or a student checkpoint. Results and the comparison table are written to `radioactive_sar_runs/spsr_inference_benchmark/benchmark_results.json` and printed in the terminal. If vLLM fails to initialize or generate, its error is recorded and shown; the benchmark does not fall back to Transformers for that vLLM case.
+This standalone microbenchmark uses the pinned Qwen teacher, eight fixed prompts, one warm-up prompt per configuration, and a deterministic synthetic 32-dimensional carrier with beta `1.1845`. The optimized decoder prefills once per prompt, expands the prefix KV cache as zero-copy views for the eight candidates, then carries only the selected candidate cache into the next block. It automatically selects BF16 when supported and FP16 otherwise. The report includes runtime, throughput, peak GPU memory, SPSR stage timings, speedups, and same-input cached/full logits, candidate-score, and selection-probability equivalence checks. It does not need calibration outputs, the portable bundle, UTS data, a student checkpoint, or vLLM. Results and the comparison table are written to `radioactive_sar_runs/spsr_inference_benchmark/benchmark_results.json` and printed in the terminal.

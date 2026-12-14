@@ -13,7 +13,9 @@ import numpy as np
 import torch
 
 from . import inference
-from .inference import SPSRDecoder, build_vllm_backend, load_teacher
+from .inference import (OptimizedSPSRDecoder, SPSRDecoder, _legacy_cache,
+                        _repeat_cache_view, load_teacher)
+from .generator import candidate_probabilities
 from .pipeline import load_config
 
 
@@ -38,7 +40,6 @@ CANDIDATE_COUNT = 8
 MAX_NEW_TOKENS = 512
 INFERENCE_BATCH_SIZE = 32
 WARMUP_PROMPTS = 1
-VLLM_GPU_MEMORY_UTILIZATION = 0.45
 
 
 def make_synthetic_carrier(hidden_size: int, seed: int = KEY_SEED) -> dict[str, np.ndarray]:
@@ -91,15 +92,17 @@ def _sync_cuda() -> None:
 
 
 @contextmanager
-def _profile_spsr(decoder: SPSRDecoder, backend) :
+def _profile_spsr(decoder: SPSRDecoder):
     """Time the three SPSR stages around the real decoder implementation."""
     timings = {"candidate_generation": 0.0, "feature_extraction": 0.0,
                "candidate_selection": 0.0}
 
     def timed(stage: str, function):
         def wrapped(*args, **kwargs):
+            _sync_cuda()
             start = time.perf_counter()
             result = function(*args, **kwargs)
+            _sync_cuda()
             timings[stage] += time.perf_counter() - start
             return result
         return wrapped
@@ -111,10 +114,10 @@ def _profile_spsr(decoder: SPSRDecoder, backend) :
         originals.append((obj, name, original))
         setattr(obj, name, timed(stage, original))
 
-    if backend is None:
-        patch(inference, "_sample_candidates_batch", "candidate_generation")
+    if isinstance(decoder, OptimizedSPSRDecoder):
+        patch(decoder, "generate_candidates_with_cache", "candidate_generation")
     else:
-        patch(backend, "generate_token_ids", "candidate_generation")
+        patch(inference, "_sample_candidates_batch", "candidate_generation")
     patch(decoder.extractor, "standalone_continuation_features", "feature_extraction")
     patch(decoder, "_project_and_score", "candidate_selection")
     patch(inference, "select_candidate", "candidate_selection")
@@ -130,7 +133,7 @@ def _requests(count: int) -> list[dict[str, Any]]:
              "seed": int(SEED)} for index in range(count)]
 
 
-def _run_one(decoder: SPSRDecoder, beta: float, backend, label: str) -> dict[str, Any]:
+def _run_one(decoder: SPSRDecoder, beta: float, label: str) -> dict[str, Any]:
     warmup_rows = _requests(WARMUP_PROMPTS)
     measured_rows = _requests(len(PROMPTS))
     _sync_cuda()
@@ -148,7 +151,7 @@ def _run_one(decoder: SPSRDecoder, beta: float, backend, label: str) -> dict[str
             rows = decoder.generate_batch(measured_rows, beta=0.0,
                                           inference_batch_size=INFERENCE_BATCH_SIZE)
         else:
-            with _profile_spsr(decoder, backend) as stage_times:
+            with _profile_spsr(decoder) as stage_times:
                 rows = decoder.generate_batch(measured_rows, beta=beta,
                                               inference_batch_size=INFERENCE_BATCH_SIZE)
         _sync_cuda()
@@ -161,35 +164,96 @@ def _run_one(decoder: SPSRDecoder, beta: float, backend, label: str) -> dict[str
         return {"status": "ERROR", "error": f"{type(exc).__name__}: {exc}"}
 
 
-def _decoder(model, tokenizer, carrier, beta: float, backend=None) -> SPSRDecoder:
-    return SPSRDecoder(model, tokenizer, carrier, carrier["key"], beta,
+def _decoder(model, tokenizer, carrier, beta: float, optimized: bool = False) -> SPSRDecoder:
+    decoder_type = OptimizedSPSRDecoder if optimized else SPSRDecoder
+    return decoder_type(model, tokenizer, carrier, carrier["key"], beta,
         block_size=BLOCK_SIZE, max_response_tokens=MAX_NEW_TOKENS,
-        microbatch=128, inference_batch_size=INFERENCE_BATCH_SIZE,
-        generation_backend=backend)
+        microbatch=128, inference_batch_size=INFERENCE_BATCH_SIZE)
+
+
+@torch.inference_mode()
+def compare_equivalence(model, tokenizer, original: SPSRDecoder,
+                        optimized: OptimizedSPSRDecoder) -> dict[str, Any]:
+    """Compare full-recompute and cached logits on identical fixed token inputs."""
+    device = next(model.parameters()).device
+    prefix = torch.as_tensor(chat_prompt_ids(tokenizer, PROMPTS[0]),
+                             device=device, dtype=torch.long).reshape(1, -1)
+    examples = (
+        "Blue light scatters through the atmosphere.", "A palindrome reads the same both ways.",
+        "Composting reduces food waste.", "Correlation alone does not show causation.",
+        "Kyoto has temples and historic streets.", "Lithium ions move between battery electrodes.",
+        "Please review the proposal by Friday.", "Eighteen apples make three per box.")
+    sequences = [tokenizer.encode(text, add_special_tokens=False)[:8] for text in examples]
+    width = min(map(len, sequences))
+    if width < 2:
+        raise RuntimeError("SPSR_EQUIVALENCE_FIXTURE_TOO_SHORT")
+    tokens = torch.as_tensor([sequence[:width] for sequence in sequences],
+                             device=device, dtype=torch.long)
+    full_prefixes = prefix.expand(len(sequences), -1)
+    prefix_mask = torch.ones_like(prefix)
+    full = model(input_ids=prefix, attention_mask=prefix_mask, use_cache=True,
+                 return_dict=True)
+    cache = _repeat_cache_view(full.past_key_values, len(sequences))
+    mask = prefix_mask.expand(len(sequences), -1)
+    diffs = []
+    for step in range(width):
+        token = tokens[:, step:step + 1]
+        mask = torch.cat((mask, torch.ones_like(token)), dim=1)
+        position = torch.full_like(token, prefix.shape[1] + step)
+        cache_out = optimized._model_step(model, token, cache, mask, position,
+            torch.arange(prefix.shape[1] + step, prefix.shape[1] + step + 1,
+                         device=device, dtype=torch.long))
+        cache = _legacy_cache(cache_out.past_key_values)
+        full_tokens = torch.cat((full_prefixes, tokens[:, :step + 1]), dim=1)
+        full_mask = torch.ones_like(full_tokens)
+        full_out = model(input_ids=full_tokens, attention_mask=full_mask, use_cache=False,
+                         return_dict=True)
+        diffs.append((cache_out.logits[:, -1, :].float() -
+                      full_out.logits[:, -1, :].float()).abs().max().item())
+    candidates = [row.tolist() for row in tokens]
+    features_a, valid_a = original.extractor.standalone_continuation_features(
+        [prefix[0].tolist()] * len(candidates), candidates, return_device=True)
+    features_b, valid_b = optimized.extractor.standalone_continuation_features(
+        [prefix[0].tolist()] * len(candidates), candidates, return_device=True)
+    scores_a = original._project_and_score(features_a, valid_a)
+    scores_b = optimized._project_and_score(features_b, valid_b)
+    probs_a = candidate_probabilities(scores_a, BETA)
+    probs_b = candidate_probabilities(scores_b, BETA)
+    score_delta = float(np.max(np.abs(scores_a - scores_b)))
+    probability_delta = float(np.max(np.abs(np.asarray(probs_a) - np.asarray(probs_b))))
+    logits_delta = float(max(diffs, default=0.0))
+    tolerance = 2e-3 if next(model.parameters()).dtype in (torch.float16, torch.bfloat16) else 1e-5
+    return {"same_candidate_inputs": True, "candidate_count": len(candidates),
+        "tokens_per_candidate": width, "max_abs_logit_difference": logits_delta,
+        "max_abs_candidate_score_difference": score_delta,
+        "max_abs_selection_probability_difference": probability_delta,
+        "tolerance": tolerance, "logits_equivalent": logits_delta <= tolerance,
+        "scores_equivalent": score_delta <= tolerance,
+        "selection_probabilities_equivalent": probability_delta <= tolerance,
+        "status": "PASS" if max(logits_delta, score_delta, probability_delta) <= tolerance else "FAIL"}
 
 
 def _print_table(results: dict[str, dict[str, Any]]) -> None:
-    clean_names = {"transformers": "clean_transformers", "vllm": "clean_vllm"}
     columns = ("Config", "Status", "Total s", "s/response", "Tokens/s", "Peak GB",
-               "Slower %", "Candidate s", "Features s", "Selection s", "Error")
+               "Slower %", "Speedup", "Candidate s", "Features s", "Selection s", "Error")
     rows = []
-    order = ("clean_transformers", "spsr_transformers", "clean_vllm", "spsr_vllm")
+    order = ("clean_transformers", "original_spsr_transformers", "optimized_spsr_transformers")
     for name in order:
         value = results[name]
-        backend = "vllm" if name.endswith("vllm") else "transformers"
-        clean = results.get(clean_names[backend], {})
+        clean = results.get("clean_transformers", {})
         status = value.get("status", "ERROR")
         metric = lambda key: (f"{value[key]:.3f}" if value.get(key) is not None else "n/a")
         slowdown = (slowdown_percent(value.get("total_inference_seconds", 0.0),
-                    clean.get("total_inference_seconds", 0.0)) if name.startswith("spsr_")
+                    clean.get("total_inference_seconds", 0.0)) if name != "clean_transformers"
                     and status == "OK" and clean.get("status") == "OK" else None)
         stage = value.get("spsr_stage_seconds", {})
         rows.append((name, status, metric("total_inference_seconds"),
             metric("mean_seconds_per_response"), metric("tokens_per_second"),
             metric("peak_gpu_memory_gb"), f"{slowdown:.1f}" if slowdown is not None else "n/a",
-            f"{stage.get('candidate_generation', 0.0):.3f}" if status == "OK" and name.startswith("spsr_") else "n/a",
-            f"{stage.get('feature_extraction', 0.0):.3f}" if status == "OK" and name.startswith("spsr_") else "n/a",
-            f"{stage.get('candidate_selection', 0.0):.3f}" if status == "OK" and name.startswith("spsr_") else "n/a",
+            metric("speedup_vs_original_spsr"),
+            f"{stage.get('candidate_generation', 0.0):.3f}" if status == "OK" and name != "clean_transformers" else "n/a",
+            f"{stage.get('feature_extraction', 0.0):.3f}" if status == "OK" and name != "clean_transformers" else "n/a",
+            f"{stage.get('candidate_selection', 0.0):.3f}" if status == "OK" and name != "clean_transformers" else "n/a",
             value.get("error", "")))
     widths = [max(len(str(cell)) for cell in [columns[index], *(row[index] for row in rows)])
               for index in range(len(columns))]
@@ -213,39 +277,35 @@ def run_benchmark(output: str | Path | None = None) -> dict[str, Any]:
           flush=True)
 
     results: dict[str, dict[str, Any]] = {}
-    for name, beta in (("clean_transformers", 0.0), ("spsr_transformers", BETA)):
+    for name, beta, optimized in (("clean_transformers", 0.0, False),
+            ("original_spsr_transformers", BETA, False),
+            ("optimized_spsr_transformers", BETA, True)):
         print(f"[SPSR benchmark] Warming up {name} ({WARMUP_PROMPTS} prompt)", flush=True)
-        decoder = _decoder(model, tokenizer, carrier, beta)
-        results[name] = _run_one(decoder, beta, None, name)
+        decoder = _decoder(model, tokenizer, carrier, beta, optimized=optimized)
+        results[name] = _run_one(decoder, beta, name)
         print(f"[SPSR benchmark] {name}: {results[name].get('status')}", flush=True)
 
-    vllm_backend, vllm_error = build_vllm_backend(MODEL_ID, revision,
-        gpu_memory_utilization=VLLM_GPU_MEMORY_UTILIZATION, max_model_len=4096)
-    if vllm_backend is None:
-        error = f"vLLM initialization failed: {vllm_error}"
-        results["clean_vllm"] = {"status": "ERROR", "error": error}
-        results["spsr_vllm"] = {"status": "ERROR", "error": error}
-        print(f"[SPSR benchmark] {error}; vLLM cases will be marked ERROR (no fallback)", flush=True)
-    else:
-        for name, beta in (("clean_vllm", 0.0), ("spsr_vllm", BETA)):
-            print(f"[SPSR benchmark] Warming up {name} ({WARMUP_PROMPTS} prompt)", flush=True)
-            decoder = _decoder(model, tokenizer, carrier, beta, vllm_backend)
-            results[name] = _run_one(decoder, beta, vllm_backend, name)
-            print(f"[SPSR benchmark] {name}: {results[name].get('status')}" +
-                  (f" — {results[name]['error']}" if results[name].get("error") else ""),
-                  flush=True)
-
-    for name in ("spsr_transformers", "spsr_vllm"):
-        clean_name = "clean_transformers" if name.endswith("transformers") else "clean_vllm"
-        result, clean = results[name], results[clean_name]
+    for name in ("original_spsr_transformers", "optimized_spsr_transformers"):
+        result, clean = results[name], results["clean_transformers"]
         if result.get("status") == "OK" and clean.get("status") == "OK":
             result["slower_than_clean_percent"] = slowdown_percent(
                 result["total_inference_seconds"], clean["total_inference_seconds"])
+    original = results["original_spsr_transformers"]
+    optimized = results["optimized_spsr_transformers"]
+    if original.get("status") == "OK" and optimized.get("status") == "OK":
+        baseline_seconds = original["total_inference_seconds"]
+        optimized["speedup_vs_original_spsr"] = (baseline_seconds /
+            optimized["total_inference_seconds"] if optimized["total_inference_seconds"] > 0 else None)
 
     output_path = (Path(output) if output else Path(__file__).resolve().parents[1] /
                    "radioactive_sar_runs" / "spsr_inference_benchmark" / "benchmark_results.json")
-    report = {"schema": "spsr.teacher_inference_benchmark.v1",
-        "status": "COMPLETE" if all(value.get("status") == "OK" for value in results.values()) else "PARTIAL",
+    original_decoder = _decoder(model, tokenizer, carrier, BETA)
+    optimized_decoder = _decoder(model, tokenizer, carrier, BETA, optimized=True)
+    print("[SPSR benchmark] Checking cached/full logits and same-input selection equivalence", flush=True)
+    equivalence = compare_equivalence(model, tokenizer, original_decoder, optimized_decoder)
+    all_ok = all(value.get("status") == "OK" for value in results.values())
+    report = {"schema": "spsr.teacher_inference_benchmark.v2",
+        "status": "COMPLETE" if all_ok and equivalence["status"] == "PASS" else "PARTIAL",
         "model": {"id": MODEL_ID, "revision": revision},
         "synthetic_carrier": {"dimension": 32, "hidden_size": int(model.config.hidden_size),
             "key_seed": KEY_SEED, "beta": BETA, "calibration": False},
@@ -255,8 +315,7 @@ def run_benchmark(output: str | Path | None = None) -> dict[str, Any]:
         "prompts": [{"prompt_id": prompt_id, "prompt": prompt}
                     for prompt_id, prompt in zip(PROMPT_IDS, PROMPTS)],
         "warmup_prompts_per_configuration": WARMUP_PROMPTS,
-        "vllm": {"requested": True, "gpu_memory_utilization": VLLM_GPU_MEMORY_UTILIZATION,
-            "max_model_len": 4096, "fallback": False, "initialization_error": vllm_error},
+        "equivalence": equivalence,
         "gpu_memory_measurement": "torch.cuda peak allocated/reserved bytes; reserved is reported as peak_gpu_memory_gb",
         "results": results, "output": str(output_path.resolve())}
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -264,7 +323,7 @@ def run_benchmark(output: str | Path | None = None) -> dict[str, Any]:
                            encoding="utf-8")
     print(f"\nResults saved to: {output_path}")
     _print_table(results)
-    del vllm_backend, model, tokenizer
+    del model, tokenizer
     gc.collect()
     torch.cuda.empty_cache()
     return report
