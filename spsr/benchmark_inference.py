@@ -16,7 +16,7 @@ print("[SPSR benchmark] Python module imports complete", flush=True)
 
 from . import inference
 from .inference import (OptimizedSPSRDecoder, SPSRDecoder, _legacy_cache,
-                        _repeat_cache_view, load_teacher)
+                        _output_cache, _repeat_cache_view, chat_prompt_ids, load_teacher)
 from .generator import candidate_probabilities
 from .pipeline import load_config
 
@@ -198,7 +198,7 @@ def compare_equivalence(model, tokenizer, original: SPSRDecoder,
     prefix_mask = torch.ones_like(prefix)
     full = model(input_ids=prefix, attention_mask=prefix_mask, use_cache=True,
                  return_dict=True)
-    cache = _repeat_cache_view(full.past_key_values, len(sequences))
+    cache = _repeat_cache_view(_output_cache(full), len(sequences))
     mask = prefix_mask.expand(len(sequences), -1)
     diffs = []
     for step in range(width):
@@ -208,7 +208,7 @@ def compare_equivalence(model, tokenizer, original: SPSRDecoder,
         cache_out = optimized._model_step(model, token, cache, mask, position,
             torch.arange(prefix.shape[1] + step, prefix.shape[1] + step + 1,
                          device=device, dtype=torch.long))
-        cache = _legacy_cache(cache_out.past_key_values)
+        cache = _legacy_cache(_output_cache(cache_out))
         full_tokens = torch.cat((full_prefixes, tokens[:, :step + 1]), dim=1)
         full_mask = torch.ones_like(full_tokens)
         full_out = model(input_ids=full_tokens, attention_mask=full_mask, use_cache=False,
@@ -292,7 +292,10 @@ def run_benchmark(output: str | Path | None = None) -> dict[str, Any]:
         print(f"[SPSR benchmark] Warming up {name} ({WARMUP_PROMPTS} prompt)", flush=True)
         decoder = _decoder(model, tokenizer, carrier, beta, optimized=optimized)
         results[name] = _run_one(decoder, beta, name)
-        print(f"[SPSR benchmark] {name}: {results[name].get('status')}", flush=True)
+        status = results[name].get("status")
+        detail = results[name].get("error")
+        print(f"[SPSR benchmark] {name}: {status}" +
+              (f" — {detail}" if detail else ""), flush=True)
 
     for name in ("original_spsr_transformers", "optimized_spsr_transformers"):
         result, clean = results[name], results["clean_transformers"]
@@ -311,7 +314,10 @@ def run_benchmark(output: str | Path | None = None) -> dict[str, Any]:
     original_decoder = _decoder(model, tokenizer, carrier, BETA)
     optimized_decoder = _decoder(model, tokenizer, carrier, BETA, optimized=True)
     print("[SPSR benchmark] Checking cached/full logits and same-input selection equivalence", flush=True)
-    equivalence = compare_equivalence(model, tokenizer, original_decoder, optimized_decoder)
+    try:
+        equivalence = compare_equivalence(model, tokenizer, original_decoder, optimized_decoder)
+    except Exception as exc:
+        equivalence = {"status": "ERROR", "error": f"{type(exc).__name__}: {exc}"}
     all_ok = all(value.get("status") == "OK" for value in results.values())
     report = {"schema": "spsr.teacher_inference_benchmark.v2",
         "status": "COMPLETE" if all_ok and equivalence["status"] == "PASS" else "PARTIAL",

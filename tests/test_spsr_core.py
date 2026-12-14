@@ -14,7 +14,8 @@ from spsr.inference import (_sample_candidates, _sample_candidates_batch, chat_p
                             SPSRDecoder, _chunks_with_oom_fallback, generate_student_response,
                             generate_student_responses_batch, response_features,
                             VLLMGenerationBackend, OptimizedSPSRDecoder,
-                            _repeat_cache_view, _select_cache_row, teacher_inference_dtype)
+                            _cache_object, _legacy_cache, _repeat_cache_view,
+                            _select_cache_row, teacher_inference_dtype)
 from spsr.statistics import aggregate_query_groups, compare_populations, exact_rademacher_tail, _heldout_tpr_at_fpr
 from spsr.pipeline import (_generate_population, _response_features_with_progress,
                            _reusable_batch, _write_batch, SPSRCheckpointedPause,
@@ -124,6 +125,29 @@ class SPSRCoreTests(unittest.TestCase):
         selected = _select_cache_row(expanded, 5)
         self.assertEqual(selected[0][0].shape, (1, 2, 3, 2))
         self.assertTrue(torch.equal(selected[0][0], key))
+
+    def test_cache_helpers_support_transformers_v5_layer_cache_api(self):
+        class Layer:
+            def __init__(self, keys, values):
+                self.keys, self.values = keys, values
+
+        key = torch.zeros((1, 2, 3, 4))
+        value = key + 1
+        class LayerCache:
+            layers = [Layer(key, value)]
+
+            def __iter__(self):
+                return iter(((key, value, None),))
+
+        self.assertEqual(_legacy_cache(LayerCache()), ((key, value),))
+
+        class V5DynamicCache:
+            def __init__(self, ddp_cache_data=None):
+                self.data = tuple(ddp_cache_data)
+
+        with patch("transformers.cache_utils.DynamicCache", V5DynamicCache):
+            converted = _cache_object(((key, value),))
+        self.assertEqual(converted.data, ((key, value),))
 
     def test_optimized_decoder_generates_eight_candidates_from_one_shared_cache(self):
         class FakeModel(torch.nn.Module):

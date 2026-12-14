@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import sys
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -52,7 +53,41 @@ def teacher_inference_dtype(bf16_supported: bool | None = None) -> torch.dtype:
 def _legacy_cache(cache):
     if hasattr(cache, "to_legacy_cache"):
         return cache.to_legacy_cache()
+    layers = getattr(cache, "layers", None)
+    if layers is not None:
+        return tuple((layer.keys, layer.values) for layer in layers
+                     if getattr(layer, "keys", None) is not None and
+                     getattr(layer, "values", None) is not None)
     return tuple(cache)
+
+
+def _cache_object(cache):
+    """Convert expanded legacy tensor views to the Cache API used by Transformers 5.x."""
+    if not isinstance(cache, tuple):
+        return cache
+    try:
+        from transformers.cache_utils import DynamicCache
+        converter = getattr(DynamicCache, "from_legacy_cache", None)
+        if converter is not None:
+            try:
+                return converter(cache)
+            except (AttributeError, TypeError, ValueError):
+                pass
+        try:
+            return DynamicCache(ddp_cache_data=cache)
+        except TypeError:
+            return cache
+    except (ImportError, TypeError, ValueError):
+        return cache
+
+
+def _output_cache(output):
+    cache = getattr(output, "cache", None)
+    if cache is None:
+        cache = getattr(output, "past_key_values", None)
+    if cache is None:
+        raise RuntimeError("SPSR_MODEL_OUTPUT_MISSING_KV_CACHE")
+    return cache
 
 
 def _repeat_cache_view(cache, count: int):
@@ -543,7 +578,19 @@ class OptimizedSPSRDecoder(SPSRDecoder):
 
     @staticmethod
     def _model_step(model, token_ids, cache, attention_mask, position_ids, cache_position):
-        options = {"input_ids": token_ids, "past_key_values": cache,
+        cache_keyword = getattr(model, "_spsr_cache_keyword", None)
+        if cache_keyword is None:
+            try:
+                parameters = inspect.signature(model.forward).parameters
+                cache_keyword = "cache" if "cache" in parameters else "past_key_values"
+            except (AttributeError, TypeError, ValueError):
+                cache_keyword = "past_key_values"
+            try:
+                model._spsr_cache_keyword = cache_keyword
+            except Exception:
+                pass
+        model_cache = _cache_object(cache) if cache_keyword == "cache" else cache
+        options = {"input_ids": token_ids, cache_keyword: model_cache,
             "attention_mask": attention_mask, "position_ids": position_ids, "use_cache": True}
         try:
             return model(**options, cache_position=cache_position)
@@ -596,7 +643,7 @@ class OptimizedSPSRDecoder(SPSRDecoder):
                                               device=device, dtype=torch.long)
                 output = self._model_step(self.model, token_ids, cache, masks, positions,
                                           cache_position)
-                cache = _legacy_cache(output.past_key_values)
+                cache = _legacy_cache(_output_cache(output))
                 logits = output.logits[:, -1, :]
                 past_length += 1
         generated = torch.stack(sampled_steps, dim=1).cpu().tolist() if sampled_steps else [[] for _ in range(count)]
@@ -623,7 +670,7 @@ class OptimizedSPSRDecoder(SPSRDecoder):
         attention_mask = torch.ones_like(input_ids)
         output = self.model(input_ids=input_ids, attention_mask=attention_mask,
                             use_cache=True, return_dict=True)
-        base_cache = _legacy_cache(output.past_key_values)
+        base_cache = _legacy_cache(_output_cache(output))
         next_logits = output.logits[:, -1, :]
         generated: list[int] = []
         block_rng = np.random.default_rng(deterministic_seed(seed, prompt_id, "selection"))
