@@ -19,6 +19,7 @@ from spsr.pipeline import (_generate_population, _response_features_with_progres
                            _reusable_batch, _write_batch, SPSRCheckpointedPause,
                            _copy_spsr_student_artifacts, _student_report, load_config)
 from spsr.data import prepare_spsr_cohorts
+from spsr.benchmark_inference import make_synthetic_carrier, summarize_measurement
 from sar_pipeline import atomic_json, atomic_jsonl, sha256_file, stable_digest, validate_prompt_splits
 
 
@@ -86,6 +87,32 @@ class SPSRCoreTests(unittest.TestCase):
         metric = _heldout_tpr_at_fpr(results, "positive", "negative", 10, 0.01)
         self.assertEqual(metric["tpr"], 1.0)
         self.assertLessEqual(abs(metric["observed_fpr"] - 0.01), 0.015)
+
+    def test_microbenchmark_metrics_use_generated_tokens_and_wall_time(self):
+        result = summarize_measurement([
+            {"generated_token_count": 12, "visible_token_count": 11},
+            {"generated_token_count": 8, "visible_token_count": 8}],
+            elapsed_seconds=4.0, peak_allocated_bytes=1_000_000_000,
+            peak_reserved_bytes=2_000_000_000,
+            stage_times={"candidate_generation": 1.0, "feature_extraction": 2.0,
+                         "candidate_selection": .25})
+        self.assertEqual(result["response_count"], 2)
+        self.assertEqual(result["generated_output_tokens"], 20)
+        self.assertEqual(result["visible_output_tokens"], 19)
+        self.assertEqual(result["mean_seconds_per_response"], 2.0)
+        self.assertEqual(result["tokens_per_second"], 5.0)
+        self.assertEqual(result["peak_gpu_memory_gb"], 2.0)
+        self.assertEqual(result["spsr_stage_seconds"]["feature_extraction"], 2.0)
+
+    def test_microbenchmark_synthetic_carrier_is_fixed_and_32_dimensional(self):
+        first = make_synthetic_carrier(hidden_size=64, seed=23)
+        second = make_synthetic_carrier(hidden_size=64, seed=23)
+        self.assertEqual(first["basis"].shape, (64, 32))
+        self.assertEqual(first["whitening"].shape, (32, 32))
+        self.assertEqual(first["key"].shape, (32,))
+        self.assertTrue(np.array_equal(first["basis"], second["basis"]))
+        self.assertTrue(np.array_equal(first["key"], second["key"]))
+        self.assertAlmostEqual(float(np.linalg.norm(first["key"])), 1.0)
 
     def test_noise_aware_carrier_solves_regularized_generalized_eigenproblem_and_whitens(self):
         rng = np.random.default_rng(412)

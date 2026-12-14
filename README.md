@@ -65,3 +65,13 @@ At startup the pipeline checks `spsr_pilot_001_r128_e3/` and `spsr_pilot_001/` a
 The default carrier is 32-dimensional Noise-Aware Stable PCA: paired prompt-conditioned and standalone features are centered within prefix, then solved as a regularized generalized eigenproblem in float64. The original Stable PCA implementation remains available for ablation. The teacher stays pinned to Qwen2.5-3B-Instruct revision `aa8e72537993ba99e69dfaafa59ed015b17504d1`; the student stays Llama-3.2-3B-Instruct at the frozen revision recorded by the source experiment. Existing carrier, sampling, SFT, cohort, and verifier settings are preserved. vLLM is attempted first for generation with optimized Transformers fallback; HF models remain responsible for feature extraction. The fallback reason and backend are recorded in provenance.
 
 The Teacher detection gate is reported but does not prevent the student run when the artifacts and numerical validation are valid. The final reports include teacher and student fingerprint metrics, per-control AUC/FPR, operational p-value results, generation quality, and links to prior Stable PCA rank-128/e3 results when present. The exact random-Rademacher test and `1e-4` operational threshold are unchanged. SPSR CPU tests do not load models or run GPU inference.
+
+### Benchmark teacher inference without experiment artifacts
+
+On a CUDA machine with the SPSR dependencies installed, compare clean and SPSR generation through Transformers and vLLM:
+
+```bash
+bash spsr/benchmark_inference.sh
+```
+
+This standalone microbenchmark uses the pinned Qwen teacher, eight fixed prompts, one warm-up prompt per configuration, and a deterministic synthetic 32-dimensional carrier with beta `1.1845`. It does not need calibration outputs, the portable bundle, UTS data, or a student checkpoint. Results and the comparison table are written to `radioactive_sar_runs/spsr_inference_benchmark/benchmark_results.json` and printed in the terminal. If vLLM fails to initialize or generate, its error is recorded and shown; the benchmark does not fall back to Transformers for that vLLM case.
