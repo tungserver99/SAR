@@ -77,9 +77,16 @@ def load_teacher(config: dict[str, Any]):
     if not torch.cuda.is_available():
         raise RuntimeError("SPSR_REQUIRES_CUDA_FOR_TEACHER_INFERENCE")
     model_id, revision = config["teacher"]["model_id"], config["teacher"]["revision"]
+    print(f"[SPSR benchmark] Loading tokenizer {model_id}@{revision}", flush=True)
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision, trust_remote_code=False)
+    dtype = teacher_inference_dtype()
+    print(f"[SPSR benchmark] Loading model weights with {dtype}; this may download several GB",
+          flush=True)
     model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision,
-        torch_dtype=teacher_inference_dtype(), attn_implementation="sdpa", trust_remote_code=False).to("cuda").eval()
+        torch_dtype=dtype, attn_implementation="sdpa", trust_remote_code=False)
+    print("[SPSR benchmark] Weights loaded on host; moving model to CUDA", flush=True)
+    model = model.to("cuda").eval()
+    print("[SPSR benchmark] Model is on CUDA; freezing weights", flush=True)
     model.requires_grad_(False)
     resolved = getattr(model.config, "_commit_hash", None)
     if resolved and resolved != revision:

@@ -12,6 +12,8 @@ from typing import Any
 import numpy as np
 import torch
 
+print("[SPSR benchmark] Python module imports complete", flush=True)
+
 from . import inference
 from .inference import (OptimizedSPSRDecoder, SPSRDecoder, _legacy_cache,
                         _repeat_cache_view, load_teacher)
@@ -138,9 +140,11 @@ def _run_one(decoder: SPSRDecoder, beta: float, label: str) -> dict[str, Any]:
     measured_rows = _requests(len(PROMPTS))
     _sync_cuda()
     try:
+        print(f"[SPSR benchmark] {label}: warm-up starting", flush=True)
         decoder.generate_batch(warmup_rows, beta=beta,
                                inference_batch_size=INFERENCE_BATCH_SIZE)
         _sync_cuda()
+        print(f"[SPSR benchmark] {label}: warm-up complete; timed run starting", flush=True)
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.reset_peak_memory_stats()
@@ -158,6 +162,7 @@ def _run_one(decoder: SPSRDecoder, beta: float, label: str) -> dict[str, Any]:
         elapsed = time.perf_counter() - started
         allocated = int(torch.cuda.max_memory_allocated()) if torch.cuda.is_available() else 0
         reserved = int(torch.cuda.max_memory_reserved()) if torch.cuda.is_available() else 0
+        print(f"[SPSR benchmark] {label}: timed run complete ({elapsed:.1f}s)", flush=True)
         return summarize_measurement(rows, elapsed, allocated, reserved, stage_times)
     except Exception as exc:
         _sync_cuda()
@@ -265,12 +270,16 @@ def _print_table(results: dict[str, dict[str, Any]]) -> None:
 
 
 def run_benchmark(output: str | Path | None = None) -> dict[str, Any]:
+    print(f"[SPSR benchmark] CUDA check; torch={torch.__version__}", flush=True)
     if not torch.cuda.is_available():
         raise RuntimeError("SPSR_BENCHMARK_REQUIRES_CUDA")
+    print(f"[SPSR benchmark] CUDA available; device={torch.cuda.get_device_name(0)}", flush=True)
     config = load_config()
     if config["teacher"]["model_id"] != MODEL_ID or config["teacher"]["revision"] != MODEL_REVISION:
         raise ValueError("SPSR_BENCHMARK_TEACHER_CONFIG_MISMATCH")
+    print("[SPSR benchmark] Loading pinned teacher/tokenizer", flush=True)
     model, tokenizer, revision = load_teacher(config)
+    print("[SPSR benchmark] Teacher loaded; preparing synthetic carrier", flush=True)
     carrier = make_synthetic_carrier(int(model.config.hidden_size))
     print(f"[SPSR benchmark] Teacher={MODEL_ID}@{revision}; prompts={len(PROMPTS)}; "
           f"beta={BETA}; candidates={CANDIDATE_COUNT}; block={BLOCK_SIZE}; max_tokens={MAX_NEW_TOKENS}",
